@@ -32,9 +32,9 @@ azure-mgmt-network==33.1.0 \
     --hash=sha256:c768d065799db9751999bf041fa5130bff6ab7b2ac281207a2a3845c3c1cfe6f \
     --hash=sha256:ca44e95967e530bdac32ff7d7e6476c84e852225e5aae148eef2694f34f9710b
     # via -r requirements/setup.in
-azure-mgmt-postgresqlflexibleservers==1.1.0 \
-    --hash=sha256:87ddb5a5e6d12c45769485d234cfe0322140e3a0a7636d0e61fb00ac544b5d20 \
-    --hash=sha256:9ede9d8ba63e9d2879cb74adc903c649af3bc5460a02787287b0cd18d754af14
+azure-mgmt-postgresqlflexibleservers==3.0.0 \
+    --hash=sha256:53db694253e1077c41927bcae9662e4e7e04f04580ddeebbc37999dbf2f28dd6 \
+    --hash=sha256:b24c38df473896bd393e340c5ea94e2ddcce98c12257edc3dc59fea261041608
     # via -r requirements/setup.in
 boto3==1.43.123 \
     --hash=sha256:055fabb990c5d2f31fce4ca569255bd640cdd11a3ca68c9ecad35f4f8a5b83b5 \
