@@ -57,8 +57,8 @@ cryptography>=50; sys_platform != "darwin" or platform_machine != "x86_64"
 # 4.4 and later has no wheel for Intel Macs before macOS 14, and 4.5 and later
 # none for Apple silicon before macOS 14.
 cryptography<49; sys_platform == "darwin" and platform_machine == "x86_64"
-snowflake-connector-python<4.4; python_version < "3.11" and sys_platform == "darwin" and platform_machine == "x86_64"
-snowflake-connector-python<4.5; python_version < "3.11" and sys_platform == "darwin" and platform_machine == "arm64"
+snowflake-connector-python<4.9; python_version < "3.11" and sys_platform == "darwin" and platform_machine == "x86_64"
+snowflake-connector-python<4.9; python_version < "3.11" and sys_platform == "darwin" and platform_machine == "arm64"
 
 # Workload capture
 pglast>=7,<9
