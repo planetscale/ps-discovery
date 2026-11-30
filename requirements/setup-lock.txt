@@ -520,9 +520,9 @@ cryptography==50.0.2 ; platform_machine != 'x86_64' or sys_platform != 'darwin' 
     #   pyjwt
     #   pyopenssl
     #   snowflake-connector-python
-filelock==3.32.7 ; python_full_version < '3.11' \
-    --hash=sha256:37b8a3d9811b0f9aef7e5ec5c71bb320de52df51e6ca9bcd6f5ad81187660da7 \
-    --hash=sha256:65ff0d0190ea42038b32bda4b77834fb05be2cad4c5b9b01aa4dfb3614536e52
+filelock==4.1.0 ; python_full_version < '3.11' \
+    --hash=sha256:2ce9818e3e2d8f284c1a964414447ef148d42a5fd5e2a477a7118e574b293ec1 \
+    --hash=sha256:ad7f724afef953e731b1cc39bcd3a09166d72ed7fcdf29e6e88b1c3235c6715d
     # via snowflake-connector-python
 google-api-core==2.44.0 \
     --hash=sha256:5ab9a396965c1227d7dea4581e562b7018aa2bca96d2de0be5eb70dc9c8ab3a1 \
