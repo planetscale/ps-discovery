@@ -177,6 +177,43 @@ def effective_ssl_mode(database: Any) -> str:
     return mode
 
 
+# libpq connection keywords a PS_DISCOVERY_DSN may set, and the DatabaseConfig
+# field each one fills.
+DSN_FIELDS = {
+    "host": "host",
+    "port": "port",
+    "dbname": "database",
+    "user": "username",
+    "password": "password",
+    "sslmode": "ssl_mode",
+    "sslrootcert": "ssl_root_cert",
+    "sslcert": "ssl_cert",
+    "sslkey": "ssl_key",
+    "connect_timeout": "connection_timeout",
+}
+
+
+def apply_dsn(database: DatabaseConfig, dsn: str) -> None:
+    """Set the PostgreSQL connection fields from a libpq DSN or URI.
+
+    It runs after the config file is read and before the command line flags,
+    so a flag such as --host still wins over the DSN.
+    """
+    from psycopg2.extensions import parse_dsn
+
+    params = parse_dsn(dsn)
+    unsupported = sorted(set(params) - set(DSN_FIELDS))
+    if unsupported:
+        raise ValueError(
+            f"PS_DISCOVERY_DSN sets unsupported keywords: {', '.join(unsupported)}. "
+            f"Use only: {', '.join(DSN_FIELDS)}"
+        )
+    for keyword, value in params.items():
+        if keyword in ("port", "connect_timeout"):
+            value = int(value)
+        setattr(database, DSN_FIELDS[keyword], value)
+
+
 @dataclass
 class MySQLConfig:
     """MySQL connection configuration."""
@@ -468,6 +505,10 @@ class ConfigManager:
         else:
             # Load from environment or use defaults
             self.config = self._load_from_environment()
+
+        dsn = os.environ.get("PS_DISCOVERY_DSN")
+        if dsn:
+            apply_dsn(self.config.database, dsn)
 
         if validate:
             self._validate_config()

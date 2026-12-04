@@ -18,6 +18,7 @@ from planetscale_discovery.config.config_manager import (
     HerokuConfig,
     OutputConfig,
     DiscoveryConfig,
+    apply_dsn,
     apply_providers_override,
     resolve_modules,
 )
@@ -439,6 +440,38 @@ class TestConfigManager:
             del os.environ["PGDATABASE"]
             del os.environ["AWS_ENABLED"]
             del os.environ["AWS_REGIONS"]
+
+    @pytest.mark.parametrize(
+        "dsn",
+        [
+            "postgresql://dsnuser:dsnpass@dsnhost:6432/dsndb?sslmode=verify-full",
+            "host=dsnhost port=6432 dbname=dsndb user=dsnuser password=dsnpass "
+            "sslmode=verify-full",
+        ],
+    )
+    def test_load_dsn_from_environment(self, dsn):
+        """PS_DISCOVERY_DSN sets the connection over the config file"""
+        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".yaml") as f:
+            yaml.dump({"database": {"host": "filehost", "database": "filedb"}}, f)
+            config_file = f.name
+
+        try:
+            with patch.dict(os.environ, {"PS_DISCOVERY_DSN": dsn}):
+                config = ConfigManager(config_file).load_config(validate=False)
+        finally:
+            os.unlink(config_file)
+
+        assert config.database.host == "dsnhost"
+        assert config.database.port == 6432
+        assert config.database.database == "dsndb"
+        assert config.database.username == "dsnuser"
+        assert config.database.password == "dsnpass"
+        assert config.database.ssl_mode == "verify-full"
+
+    def test_dsn_rejects_unsupported_keyword(self):
+        """A DSN keyword with no config field fails instead of being dropped"""
+        with pytest.raises(ValueError, match="options"):
+            apply_dsn(DatabaseConfig(), "host=dsnhost options=-cfoo=bar")
 
     def test_load_aws_config(self):
         """Test loading AWS configuration"""
