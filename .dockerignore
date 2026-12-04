@@ -17,9 +17,3 @@ htmlcov/
 .coverage
 .pytest_cache/
 .mypy_cache/
-.github/
-.githooks/
-tests/
-test-data/
-docs/
-Dockerfile*
