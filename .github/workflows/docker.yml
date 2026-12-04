@@ -1,0 +1,103 @@
+name: Docker Image
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions: {}
+
+env:
+  AWS_REGISTRY: 997601596833.dkr.ecr.us-east-1.amazonaws.com
+  GCP_REGISTRY: us-docker.pkg.dev/planetscale-registry
+  AZURE_REGISTRY: planetscale.azurecr.io
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: docker build -t ps-discovery:pr .
+
+      - name: Run image
+        run: |
+          docker run --rm ps-discovery:pr --help
+          docker run --rm ps-discovery:pr workload --help
+
+  push:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # The registry identities in planetscale/infra trust only this environment,
+    # which is limited to main.
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Auth to AWS
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4
+        with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::997601596833:role/bk-ps-discovery
+
+      - name: Auth to Google Cloud
+        id: gcp-auth
+        uses: google-github-actions/auth@6fc4af4b145ae7821d527454aa9bd537d1f2dc5f # v2
+        with:
+          token_format: access_token
+          workload_identity_provider: projects/409429493439/locations/global/workloadIdentityPools/github-actions/providers/github-actions
+          service_account: bk-ps-discovery@planetscale-build.iam.gserviceaccount.com
+
+      - name: Login to Google GAR
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
+        with:
+          registry: ${{ env.GCP_REGISTRY }}
+          username: oauth2accesstoken
+          password: ${{ steps.gcp-auth.outputs.access_token }}
+
+      - name: Login to AWS ECR
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
+        with:
+          registry: ${{ env.AWS_REGISTRY }}
+
+      # AZURE_CLIENT_ID is a repo variable published by infra's github_repos_iam.
+      - name: Auth to Azure
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: 82c6e797-c5c6-4833-9558-9796e34ceccf
+          subscription-id: 3e5ff4bb-6d3b-479b-93cb-de6e9e8d4f08
+
+      - name: Login to Azure ACR
+        run: az acr login --name planetscale
+
+      - name: Set up Docker Buildx for multi-arch builds
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build and push
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.GCP_REGISTRY }}/prod/ps-discovery:${{ github.sha }}
+            ${{ env.GCP_REGISTRY }}/prod/ps-discovery:latest
+            ${{ env.AWS_REGISTRY }}/main/ps-discovery:${{ github.sha }}
+            ${{ env.AWS_REGISTRY }}/main/ps-discovery:latest
+            ${{ env.AZURE_REGISTRY }}/prod/ps-discovery:${{ github.sha }}
+            ${{ env.AZURE_REGISTRY }}/prod/ps-discovery:latest
