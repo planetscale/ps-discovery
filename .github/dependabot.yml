@@ -29,8 +29,13 @@ updates:
         update-types:
           - "minor"
           - "patch"
-    # Major bumps are intentionally left ungrouped so each gets its own
-    # PR for individual review.
+      major-updates:
+        update-types:
+          - "major"
+      security-updates:
+        applies-to: security-updates
+        patterns:
+          - "*"
     allow:
       - dependency-type: "all"
 
