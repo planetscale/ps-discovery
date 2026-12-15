@@ -414,7 +414,7 @@ Query workload capture uses the Postgres `database:` connection, not the Snowfla
 ## Additional Resources
 
 - [PlanetScale Discovery Tool](https://planetscale.com/docs/postgres/imports/discovery-tool)
-- Peer provider pages: [AWS](aws.md), [GCP](gcp.md), [Neon](neon.md), [Heroku](heroku.md), [Supabase](supabase.md), [PlanetScale](planetscale.md)
+- Peer provider pages: [AWS](aws.md), [GCP](gcp.md), [Neon](neon.md), [Heroku](heroku.md), [Supabase](supabase.md), [Render](render.md), [PlanetScale](planetscale.md)
 
 ## Support
 

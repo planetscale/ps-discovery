@@ -274,6 +274,17 @@ class NeonConfig:
 
 
 @dataclass
+class RenderConfig:
+    """Render provider configuration."""
+
+    enabled: bool = False
+    api_key: Optional[str] = None
+    owner_id: Optional[str] = None
+    target_database: Optional[str] = None
+    discover_all: bool = True
+
+
+@dataclass
 class PlanetScaleConfig:
     """PlanetScale provider configuration."""
 
@@ -320,6 +331,7 @@ class DiscoveryConfig:
     supabase: SupabaseConfig = field(default_factory=SupabaseConfig)
     heroku: HerokuConfig = field(default_factory=HerokuConfig)
     neon: NeonConfig = field(default_factory=NeonConfig)
+    render: RenderConfig = field(default_factory=RenderConfig)
     planetscale: PlanetScaleConfig = field(default_factory=PlanetScaleConfig)
     snowflake: SnowflakeConfig = field(default_factory=SnowflakeConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
@@ -379,6 +391,7 @@ def resolve_modules(
             config.supabase,
             config.heroku,
             config.neon,
+            config.render,
             config.planetscale,
             config.snowflake,
         )
@@ -396,6 +409,7 @@ def apply_providers_override(config: DiscoveryConfig, providers: List[str]) -> N
     config.supabase.enabled = "supabase" in enabled
     config.heroku.enabled = "heroku" in enabled
     config.neon.enabled = "neon" in enabled
+    config.render.enabled = "render" in enabled
     config.planetscale.enabled = "planetscale" in enabled
     config.snowflake.enabled = "snowflake" in enabled
 
@@ -464,6 +478,7 @@ class ConfigManager:
                     f"  Supabase: {docs_base}/docs/providers/supabase.md\n"
                     f"  Heroku:   {docs_base}/docs/providers/heroku.md\n"
                     f"  Neon:     {docs_base}/docs/providers/neon.md\n"
+                    f"  Render:   {docs_base}/docs/providers/render.md\n"
                     f"  PlanetScale: {docs_base}/docs/providers/planetscale.md\n"
                     f"  Snowflake: {docs_base}/docs/providers/snowflake.md"
                 ) from e
@@ -698,6 +713,18 @@ class ConfigManager:
                 "discover_all", neon_config.discover_all
             )
 
+        # Parse Render config
+        render_config = RenderConfig()
+        if "providers" in config_data and "render" in (config_data["providers"] or {}):
+            render_data = config_data["providers"]["render"] or {}
+            render_config.enabled = render_data.get("enabled", render_config.enabled)
+            render_config.api_key = render_data.get("api_key")
+            render_config.owner_id = render_data.get("owner_id")
+            render_config.target_database = render_data.get("target_database")
+            render_config.discover_all = render_data.get(
+                "discover_all", render_config.discover_all
+            )
+
         # Parse PlanetScale config
         planetscale_config = PlanetScaleConfig()
         if "providers" in config_data and "planetscale" in (
@@ -767,6 +794,7 @@ class ConfigManager:
             supabase=supabase_config,
             heroku=heroku_config,
             neon=neon_config,
+            render=render_config,
             planetscale=planetscale_config,
             snowflake=snowflake_config,
             output=output_config,
@@ -875,6 +903,14 @@ class ConfigManager:
             org_id=os.getenv("NEON_ORG_ID"),
         )
 
+        # Render configuration
+        render_config = RenderConfig(
+            enabled=os.getenv("RENDER_ENABLED", "false").lower() == "true",
+            api_key=os.getenv("RENDER_API_KEY"),
+            owner_id=os.getenv("RENDER_OWNER_ID"),
+            target_database=os.getenv("RENDER_TARGET_DATABASE"),
+        )
+
         # PlanetScale configuration
         planetscale_config = PlanetScaleConfig(
             enabled=os.getenv("PLANETSCALE_ENABLED", "false").lower() == "true",
@@ -914,6 +950,7 @@ class ConfigManager:
             supabase=supabase_config,
             heroku=heroku_config,
             neon=neon_config,
+            render=render_config,
             planetscale=planetscale_config,
             snowflake=snowflake_config,
             output=output_config,
@@ -1031,6 +1068,7 @@ class ConfigManager:
                 or self.config.supabase.enabled
                 or self.config.heroku.enabled
                 or self.config.neon.enabled
+                or self.config.render.enabled
                 or self.config.planetscale.enabled
                 or self.config.snowflake.enabled
             ):
@@ -1039,7 +1077,7 @@ class ConfigManager:
                     "  Enable a provider in your config file (e.g. providers.aws.enabled: true)\n"
                     "  or pass --providers on the command line (e.g. --providers heroku).\n"
                     "  Supported providers: aws, gcp, azure, supabase, heroku, neon, "
-                    "planetscale, snowflake"
+                    "render, planetscale, snowflake"
                 )
 
             # Azure has no ambient subscription default, and the SDK's own
@@ -1062,7 +1100,8 @@ class ConfigManager:
         Args:
             output_path: Path where the template should be saved
             providers: List of cloud providers to include (aws, gcp, azure,
-                      supabase, heroku, neon, planetscale, snowflake).
+                      supabase, heroku, neon, render, planetscale,
+                      snowflake).
                       If None or empty, no cloud provider sections are generated.
             engines: List of database engines to include (postgres, mysql).
                     Defaults to ["postgres"].
@@ -1277,6 +1316,20 @@ mysql:
     # Optional: filter to a specific organization
     # org_id: your-org-id
     discover_all: true  # Discover all Neon projects
+
+"""
+
+                if "render" in providers:
+                    template_yaml += """  render:
+    enabled: true
+    # Create an API key at: https://dashboard.render.com/u/settings?add-api-key
+    # Or set RENDER_API_KEY environment variable
+    api_key: your_render_api_key
+    # Optional: limit to one workspace (otherwise all workspaces the key can see)
+    # owner_id: tea-xxxxxxxxxxxxxxxxxxxx
+    # Optional: analyze one database (ID or name) and its read replicas
+    # target_database: dpg-xxxxxxxxxxxxxxxxxxxx-a
+    discover_all: true  # Discover all Render Postgres databases
 
 """
 
