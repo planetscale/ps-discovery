@@ -8,7 +8,7 @@ IMPORTANT: This analyzer can be expensive on large databases. Use sampling
 or target specific tables to avoid performance issues.
 """
 
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
 
@@ -70,6 +70,9 @@ class DataSizeAnalyzer(DatabaseAnalyzer):
             },
         )
         self.citus = self.config.get("citus")
+        # Tables and columns whose sizes could not be read, for one warning each.
+        self._unread_tables: List[Tuple[str, Exception]] = []
+        self._unread_columns: List[Tuple[str, Exception]] = []
 
     def analyze(self) -> Dict[str, Any]:
         """
@@ -178,6 +181,9 @@ class DataSizeAnalyzer(DatabaseAnalyzer):
                 )
                 results["summary"]["total_tables_skipped"] += 1
 
+        self.add_partial_read_warning("column sizes", "table(s)", self._unread_tables)
+        self.add_partial_read_warning("sizes", "column(s)", self._unread_columns)
+
         if citus_skipped:
             self.add_warning(
                 f"Skipped {citus_skipped} Citus table(s): data size analysis reads "
@@ -242,7 +248,7 @@ class DataSizeAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get tables to analyze: {e}")
+            self.add_error("Failed to get tables to analyze", e)
             return []
 
     def _analyze_table(
@@ -302,6 +308,7 @@ class DataSizeAnalyzer(DatabaseAnalyzer):
             self.logger.error(
                 f"Failed to analyze table {schema_name}.{table_name}: {e}"
             )
+            self._unread_tables.append((f"{schema_name}.{table_name}", e))
             return None
 
     def _get_columns_to_check(self, schema_name: str, table_name: str) -> List[tuple]:
@@ -350,6 +357,7 @@ class DataSizeAnalyzer(DatabaseAnalyzer):
             self.logger.error(
                 f"Failed to get columns for {schema_name}.{table_name}: {e}"
             )
+            self._unread_tables.append((f"{schema_name}.{table_name}", e))
             return []
 
     def _analyze_column(
@@ -419,5 +427,8 @@ class DataSizeAnalyzer(DatabaseAnalyzer):
         except Exception as e:
             self.logger.warning(
                 f"Failed to analyze column {schema_name}.{table_name}.{column_name}: {e}"
+            )
+            self._unread_columns.append(
+                (f"{schema_name}.{table_name}.{column_name}", e)
             )
             return None

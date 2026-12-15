@@ -2,13 +2,20 @@
 Unit tests for PostgreSQL Configuration Analyzer
 """
 
+import json
+
 import pytest
 from unittest.mock import MagicMock, patch
 from planetscale_discovery.database.analyzers.config_analyzer import ConfigAnalyzer
 from tests.fixtures.database_responses import (
+    PG_SETTINGS_ROWS,
+    PG_SETTINGS_SECRETS,
     POSTGRES_VERSION_RESPONSE,
     POSTGRES_VERSION_NUM_RESPONSE,
     POSTGRES_SETTINGS_RESPONSE,
+    FakeConnection,
+    FakeCursor,
+    pg_settings_responder,
 )
 
 
@@ -233,3 +240,131 @@ class TestConfigAnalyzer:
         assert result["major_version"] == expected_major
         assert result["minor_version"] == expected_minor
         assert result["patch_version"] == expected_patch
+
+
+class _UndecodableSourcefileCursor(FakeCursor):
+    """Fails to decode sourcefile, as psycopg2 does on some managed services."""
+
+    def fetchall(self):
+        sql = self.connection.executed[-1][0]
+        if "FROM pg_settings" in sql and "NULL as sourcefile" not in sql:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return super().fetchall()
+
+
+class _UndecodableSourcefileConnection(FakeConnection):
+    def cursor(self, *args, **kwargs):
+        return _UndecodableSourcefileCursor(self)
+
+
+def _settings_connection(connection_class=FakeConnection):
+    return connection_class(
+        [
+            ("server_version_num", [{"server_version_num": "180000"}]),
+            ("FROM pg_settings", pg_settings_responder(PG_SETTINGS_ROWS)),
+        ]
+    )
+
+
+def _rows_by_name(rows):
+    return {row["name"]: row for row in rows}
+
+
+def _assert_no_secret(result):
+    text = json.dumps(result)
+    for secret in PG_SETTINGS_SECRETS:
+        assert secret not in text
+
+
+class TestSecretSettingsAreMasked:
+    """A setting whose name suggests a secret, such as a standby's
+    primary_conninfo, is masked in every list that can return it."""
+
+    def test_server_settings_mask_primary_conninfo(self):
+        """Catches the full settings list printing a standby's password."""
+        result = ConfigAnalyzer(_settings_connection())._get_server_settings()
+        rows = _rows_by_name(result)
+
+        assert rows["primary_conninfo"]["setting"] == "[masked]"
+        assert rows["primary_conninfo"]["reset_val"] == "[masked]"
+        assert rows["primary_conninfo"]["boot_val"] == ""
+        assert rows["password_encryption"]["setting"] == "md5"
+        _assert_no_secret(result)
+
+    def test_runtime_changes_mask_primary_conninfo_and_keep_enum_values(self):
+        """Catches runtime changes printing a secret, or masking
+        password_encryption because vartype was not selected."""
+        result = ConfigAnalyzer(_settings_connection())._get_runtime_settings()
+        rows = _rows_by_name(result["runtime_changes"])
+
+        assert rows["primary_conninfo"]["setting"] == "[masked]"
+        assert rows["primary_conninfo"]["reset_val"] == "[masked]"
+        assert rows["password_encryption"]["setting"] == "md5"
+        _assert_no_secret(result)
+
+    def test_session_settings_mask_a_token_and_keep_a_bool(self):
+        """Catches session settings printing an extension's token, or masking
+        md5_password_warnings because vartype was not selected."""
+        result = ConfigAnalyzer(_settings_connection())._get_runtime_settings()
+
+        assert result["session_settings"] == {
+            "md5_password_warnings": "off",
+            "auto_explain.log_format": "json",
+            "myext.api_token": "[masked]",
+        }
+
+    def test_modified_settings_mask_secrets_and_keep_enum_values(self):
+        """Catches modified settings printing a secret, or masking
+        password_encryption because vartype was not selected."""
+        result = ConfigAnalyzer(_settings_connection())._get_modified_settings()
+        rows = _rows_by_name(result)
+
+        assert rows["primary_conninfo"]["setting"] == "[masked]"
+        assert rows["ssl_passphrase_command"]["setting"] == "[masked]"
+        assert rows["password_encryption"]["setting"] == "md5"
+        assert rows["password_encryption"]["boot_val"] == "scram-sha-256"
+        assert rows["archive_command"]["setting"] == "(disabled)"
+        _assert_no_secret(result)
+
+    def test_modified_settings_without_sourcefile_mask_secrets_and_keep_enum_values(
+        self,
+    ):
+        """Catches the query without sourcefile, run on a decoding error,
+        printing a secret or masking password_encryption."""
+        connection = _settings_connection(_UndecodableSourcefileConnection)
+
+        result = ConfigAnalyzer(connection)._get_modified_settings()
+        rows = _rows_by_name(result)
+
+        assert any("NULL as sourcefile" in sql for sql in connection.statements())
+        assert rows["primary_conninfo"]["setting"] == "[masked]"
+        assert rows["password_encryption"]["setting"] == "md5"
+        _assert_no_secret(result)
+
+    def test_restart_required_settings_mask_primary_conninfo(self):
+        """Catches restart-required settings printing primary_conninfo, which
+        needs a restart on PostgreSQL 12."""
+        result = ConfigAnalyzer(_settings_connection())._get_restart_required_settings()
+        rows = _rows_by_name(result)
+
+        assert rows["primary_conninfo"]["setting"] == "[masked]"
+        assert rows["max_connections"]["setting"] == "100"
+        _assert_no_secret(result)
+
+    def test_connection_settings_mask_key_files_and_keep_enum_values(self):
+        """Catches connection settings printing a setting named for a key, or
+        masking password_encryption because vartype was not selected."""
+        result = ConfigAnalyzer(_settings_connection())._get_connection_settings()
+
+        assert result["ssl_key_file"]["setting"] == "[masked]"
+        assert result["krb_server_keyfile"]["setting"] == "[masked]"
+        assert result["password_encryption"]["setting"] == "md5"
+        assert result["max_connections"]["setting"] == "100"
+
+    def test_security_settings_mask_key_files_and_keep_enum_values(self):
+        """Catches security settings printing a setting named for a key, or
+        masking password_encryption because vartype was not selected."""
+        result = ConfigAnalyzer(_settings_connection())._get_security_settings()
+
+        assert result["ssl_key_file"]["setting"] == "[masked]"
+        assert result["password_encryption"]["setting"] == "md5"

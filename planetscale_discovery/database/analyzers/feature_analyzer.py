@@ -99,6 +99,7 @@ class FeatureAnalyzer(DatabaseAnalyzer):
 
                 # Count objects created by extensions
                 extension_objects = {}
+                unread_objects = []
                 for ext in extensions:
                     try:
                         cursor.execute(
@@ -121,7 +122,11 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                         self.logger.warning(
                             f"Could not get objects for extension {ext['extname']}: {e}"
                         )
+                        unread_objects.append((ext["extname"], e))
 
+                self.add_partial_read_warning(
+                    "object counts", "extension(s)", unread_objects
+                )
                 return {
                     "installed_extensions": extensions,
                     "extension_dependencies": extension_dependencies,
@@ -338,6 +343,7 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                     composite_types + enum_types + domain_types + range_types
                 )
 
+                unread_usage = []
                 for custom_type in all_custom_types:
                     type_name = (
                         f"{custom_type['schema_name']}.{custom_type['type_name']}"
@@ -360,7 +366,9 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                         self.logger.warning(
                             f"Could not get usage for type {type_name}: {e}"
                         )
+                        unread_usage.append((type_name, e))
 
+                self.add_partial_read_warning("usage", "type(s)", unread_usage)
                 return {
                     "composite_types": composite_types,
                     "enum_types": enum_types,
@@ -422,7 +430,8 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                 """)
                 json_columns = [dict(row) for row in cursor.fetchall()]
 
-                # HSTORE columns (if extension is available)
+                # HSTORE columns. The type is matched by name, so without the
+                # extension the query returns no rows.
                 hstore_columns = []
                 try:
                     cursor.execute("""
@@ -442,8 +451,8 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                         ORDER BY n.nspname, c.relname, a.attname
                     """)
                     hstore_columns = [dict(row) for row in cursor.fetchall()]
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.add_warning(f"Could not get hstore columns: {str(e).strip()}")
 
                 # Geometry/Geography columns (PostGIS)
                 spatial_columns = []
@@ -465,8 +474,8 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                         ORDER BY n.nspname, c.relname, a.attname
                     """)
                     spatial_columns = [dict(row) for row in cursor.fetchall()]
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.add_warning(f"Could not get spatial columns: {str(e).strip()}")
 
                 # Large object columns
                 cursor.execute("""
@@ -659,9 +668,12 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                         """)
                         user_mappings = [dict(row) for row in cursor.fetchall()]
                     except Exception as e:
-                        # This is expected on managed databases (RDS, Cloud SQL) where pg_user_mapping access is restricted
-                        self.logger.debug(
-                            f"Could not access pg_user_mapping (restricted on managed databases): {e}"
+                        # Expected for a role that is not a superuser, such as
+                        # on RDS or Cloud SQL: PostgreSQL restricts
+                        # pg_user_mapping. The warning tells a reader that
+                        # user_mappings was not read.
+                        self.add_warning(
+                            f"Could not read user mappings from pg_user_mapping: {str(e).strip()}"
                         )
 
                 return {
@@ -730,9 +742,12 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                         ORDER BY subname
                     """)
                     subscriptions = [dict(row) for row in cursor.fetchall()]
-                except Exception:
-                    # Subscriptions might not be available in all versions
-                    pass
+                except Exception as e:
+                    # pg_subscription arrived with pg_publication, read above,
+                    # in PostgreSQL 10. PostgreSQL revokes subconninfo from
+                    # PUBLIC, so this read fails for most roles that are not
+                    # superusers.
+                    self.add_warning(f"Could not read subscriptions: {str(e).strip()}")
 
                 return {
                     "publications": publications,
@@ -789,6 +804,7 @@ class FeatureAnalyzer(DatabaseAnalyzer):
 
                 # Partition count per partitioned table
                 partition_counts = {}
+                unread_counts = []
                 for table in partitioned_tables:
                     try:
                         cursor.execute(
@@ -809,7 +825,13 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                         self.logger.warning(
                             f"Could not get partition count for {table['table_name']}: {e}"
                         )
+                        unread_counts.append(
+                            (f"{table['schema_name']}.{table['table_name']}", e)
+                        )
 
+                self.add_partial_read_warning(
+                    "partition count", "table(s)", unread_counts
+                )
                 return {
                     "partitioned_tables": partitioned_tables,
                     "partition_counts": partition_counts,
@@ -870,7 +892,7 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get background workers: {e}")
+            self.add_error("Failed to get background workers", e)
             return []
 
     def _get_event_triggers(self) -> List[Dict[str, Any]]:
@@ -896,5 +918,5 @@ class FeatureAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get event triggers: {e}")
+            self.add_error("Failed to get event triggers", e)
             return []
