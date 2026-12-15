@@ -4,7 +4,7 @@ Tests for CLI argument parsing and command handling.
 
 import pytest
 import argparse
-from unittest.mock import Mock, patch, mock_open
+from unittest.mock import Mock, call, patch, mock_open
 
 import tempfile
 from pathlib import Path
@@ -1489,3 +1489,457 @@ class TestCockroachSummary:
         summary = results["summary"]["database_summary"]
         assert summary["tables_analyzed"] is None
         assert summary["logical_size_bytes"] is None
+
+
+class TestCollectionStatus:
+    """The summary says whether the results hold every source the run asked for."""
+
+    def config(self, modules, providers=(), engine="postgres"):
+        from planetscale_discovery.config.config_manager import (
+            DatabaseConfig,
+            DiscoveryConfig,
+        )
+
+        config = DiscoveryConfig()
+        config.engine = engine
+        config.database = DatabaseConfig(database="postgres", username="discovery")
+        config.modules = list(modules)
+        for name in providers:
+            getattr(config, name).enabled = True
+        return config
+
+    def database_results(self, failed=()):
+        # Shapes as run_analysis() writes them: a module that raised holds
+        # only its error and status.
+        analysis = {
+            "config": {"server_configuration": {"max_connections": "100"}},
+            "schema": {"table_analysis": [{"table": "public.orders"}]},
+            "performance": {"query_performance": {"top_queries": []}},
+        }
+        for name in failed:
+            analysis[name] = {"error": "permission denied", "status": "failed"}
+        return {"engine": "postgres", "analysis_results": analysis}
+
+    def provider(self, name, errors=()):
+        # Shape of a provider entry as analyze() returns it.
+        return {
+            "provider": name,
+            "summary": {"database_instances": 2},
+            "metadata": {"error_count": len(errors), "errors": list(errors)},
+        }
+
+    def error(self, message):
+        return {"message": message, "analyzer": "AWSAnalyzer"}
+
+    def statuses(self, status):
+        return {s["source"]: s["status"] for s in status["sources"]}
+
+    def test_a_database_that_returned_nothing_is_not_collected(self):
+        """Catches a failed database connection reported as a complete run."""
+        from planetscale_discovery.cli import collection_status
+
+        status = collection_status(
+            {"database_results": None}, self.config(["database"])
+        )
+        assert self.statuses(status) == {"database": "not_collected"}
+        assert status["complete"] is False
+
+    def test_a_database_whose_every_module_failed_is_not_collected(self):
+        """Catches a run whose every analysis failed reported as collected."""
+        from planetscale_discovery.cli import collection_status
+
+        results = {
+            "database_results": {
+                "engine": "postgres",
+                "analysis_results": {
+                    "schema": {"error": "permission denied", "status": "failed"},
+                    "config": {"error": "permission denied", "status": "failed"},
+                },
+            }
+        }
+        status = collection_status(results, self.config(["database"]))
+        assert self.statuses(status) == {"database": "not_collected"}
+
+    def test_a_database_with_some_failed_modules_is_incomplete(self):
+        """Catches a failed module hidden behind the modules that worked."""
+        from planetscale_discovery.cli import collection_status
+
+        results = {"database_results": self.database_results(failed=["security"])}
+        status = collection_status(results, self.config(["database"]))
+        assert status["sources"] == [
+            {
+                "source": "database",
+                "engine": "postgres",
+                "status": "incomplete",
+                "detail": "1 of 4 modules failed: security",
+            }
+        ]
+        assert status["complete"] is False
+
+    def test_a_full_database_result_is_complete(self):
+        """Catches a healthy run warned about."""
+        from planetscale_discovery.cli import collection_status
+
+        results = {"database_results": self.database_results()}
+        status = collection_status(results, self.config(["database"]))
+        assert status == {
+            "complete": True,
+            "sources": [
+                {"source": "database", "engine": "postgres", "status": "collected"}
+            ],
+        }
+
+    def test_each_enabled_provider_gets_its_own_status(self):
+        """Catches a missing provider, or one that recorded errors, reported as
+        collected, and a status given to the wrong provider."""
+        from planetscale_discovery.cli import collection_status
+
+        results = {
+            "cloud_results": {
+                "providers": {
+                    "aws": self.provider("aws"),
+                    "gcp": self.provider(
+                        "gcp", [self.error("Failed to analyze region us-central1")]
+                    ),
+                }
+            }
+        }
+        status = collection_status(
+            results, self.config(["cloud"], providers=["aws", "gcp", "neon"])
+        )
+        assert self.statuses(status) == {
+            "aws": "collected",
+            "gcp": "incomplete",
+            "neon": "not_collected",
+        }
+        assert status["sources"][1]["detail"] == "1 error"
+
+    def test_a_provider_entry_that_is_only_an_error_is_not_collected(self):
+        """Catches an analyze() that returned its authentication failure
+        counted as a provider whose data is merely incomplete."""
+        from planetscale_discovery.cli import collection_status
+
+        entry = {
+            "error": "Authentication failed",
+            "metadata": {"error_count": 1, "errors": [self.error("HTTP 401")]},
+        }
+        results = {"cloud_results": {"providers": {"heroku": entry}}}
+        status = collection_status(results, self.config(["cloud"], ["heroku"]))
+        assert self.statuses(status) == {"heroku": "not_collected"}
+
+    def test_only_requested_sources_are_listed(self):
+        """Catches a provider the user never enabled, or a database never asked
+        for, listed in the warning."""
+        from planetscale_discovery.cli import collection_status
+
+        results = {
+            "database_results": self.database_results(),
+            "cloud_results": {"providers": {"neon": self.provider("neon")}},
+        }
+        status = collection_status(results, self.config(["cloud"], ["neon"]))
+        assert [s["source"] for s in status["sources"]] == ["neon"]
+
+    def test_a_cloud_run_that_raised_lists_every_enabled_provider(self):
+        """Catches providers dropped from the warning when cloud discovery
+        returned no result at all."""
+        from planetscale_discovery.cli import collection_status
+
+        status = collection_status(
+            {"cloud_results": None}, self.config(["cloud"], ["aws", "render"])
+        )
+        assert self.statuses(status) == {
+            "aws": "not_collected",
+            "render": "not_collected",
+        }
+
+    def test_every_enabled_provider_is_listed_under_its_name(self, capsys):
+        """Catches a provider left out of the status, so a failed run of it
+        reads as complete, and a provider printed under the wrong name."""
+        import dataclasses
+
+        from planetscale_discovery.cli import (
+            collection_status,
+            print_collection_status,
+        )
+        from planetscale_discovery.config.config_manager import DiscoveryConfig
+
+        config = DiscoveryConfig()
+        config.modules = ["cloud"]
+        providers = [
+            f.name
+            for f in dataclasses.fields(config)
+            if hasattr(getattr(config, f.name), "enabled")
+        ]
+        for name in providers:
+            getattr(config, name).enabled = True
+
+        status = collection_status({"cloud_results": {"providers": {}}}, config)
+        print_collection_status(status, results_written=True)
+
+        assert len(status["sources"]) == len(providers)
+        lines = [
+            line.strip()
+            for line in capsys.readouterr().out.splitlines()
+            if "[NOT COLLECTED]" in line
+        ]
+        assert lines == [
+            "[NOT COLLECTED]  AWS",
+            "[NOT COLLECTED]  GCP",
+            "[NOT COLLECTED]  Azure",
+            "[NOT COLLECTED]  Supabase",
+            "[NOT COLLECTED]  Heroku",
+            "[NOT COLLECTED]  Neon",
+            "[NOT COLLECTED]  Render",
+            "[NOT COLLECTED]  PlanetScale",
+            "[NOT COLLECTED]  Snowflake",
+        ]
+
+    def test_only_a_read_failed_warning_makes_a_provider_incomplete(self):
+        """Catches a denied inventory read, recorded as a warning, reported as
+        collected, and an ordinary warning raised as a failure."""
+        from planetscale_discovery.cli import collection_status
+
+        def provider(warning):
+            return {
+                "provider": "x",
+                "summary": {"total_databases": 1},
+                "metadata": {"error_count": 0, "errors": [], "warnings": [warning]},
+            }
+
+        results = {
+            "cloud_results": {
+                "providers": {
+                    "azure": provider(
+                        {
+                            "message": "Insufficient permissions while listing "
+                            "PostgreSQL Flexible Servers",
+                            "code": "read_failed",
+                        }
+                    ),
+                    "supabase": provider(
+                        {
+                            "message": "Database config endpoint not available, "
+                            "using plan-based defaults"
+                        }
+                    ),
+                }
+            }
+        }
+        status = collection_status(
+            results, self.config(["cloud"], ["azure", "supabase"])
+        )
+        assert status["sources"] == [
+            {"source": "azure", "status": "incomplete", "detail": "1 error"},
+            {"source": "supabase", "status": "collected"},
+        ]
+
+
+class TestCollectionStatusOutput:
+    """The header says complete, incomplete, or failed, then names the sources."""
+
+    def printed(self, capsys, status, results_written):
+        from planetscale_discovery.cli import print_collection_status
+
+        print_collection_status(status, results_written=results_written)
+        return capsys.readouterr().out
+
+    def test_a_complete_run_says_complete(self, capsys):
+        """Catches a healthy run printed with a warning."""
+        out = self.printed(
+            capsys,
+            {
+                "complete": True,
+                "sources": [
+                    {"source": "database", "engine": "mysql", "status": "collected"}
+                ],
+            },
+            True,
+        )
+        assert "DISCOVERY SUMMARY: COMPLETE" in out
+        assert "[OK]             MySQL database" in out
+        assert "Do not send" not in out
+
+    def test_an_incomplete_run_says_incomplete_and_names_each_source(self, capsys):
+        """Catches a missing source printed without a warning, or the wrong label."""
+        out = self.printed(
+            capsys,
+            {
+                "complete": False,
+                "sources": [
+                    {
+                        "source": "database",
+                        "engine": "postgres",
+                        "status": "not_collected",
+                    },
+                    {"source": "aws", "status": "incomplete", "detail": "5 errors"},
+                ],
+            },
+            True,
+        )
+        assert "DISCOVERY SUMMARY: INCOMPLETE" in out
+        assert "[NOT COLLECTED]  PostgreSQL database" in out
+        assert "[INCOMPLETE]     AWS: 5 errors" in out
+        assert "Do not send these results." in out
+
+    def test_a_run_that_wrote_no_results_says_so(self, capsys):
+        """Catches the failed-run header replaced by the incomplete one."""
+        out = self.printed(
+            capsys,
+            {
+                "complete": False,
+                "sources": [{"source": "neon", "status": "not_collected"}],
+            },
+            False,
+        )
+        assert "DISCOVERY FAILED: NO RESULTS FILE WRITTEN" in out
+        assert "[NOT COLLECTED]  Neon" in out
+        assert "Do not send" not in out
+
+    @pytest.mark.parametrize(
+        "command, expect_exit", [("database", True), ("both", False)]
+    )
+    def test_a_failed_database_is_reported_on_every_path(
+        self, tmp_path, capsys, command, expect_exit
+    ):
+        """Catches a run that lost its database printing no warning, and the
+        status missing from the results file."""
+        import json
+
+        from planetscale_discovery.config.config_manager import (
+            DatabaseConfig,
+            DiscoveryConfig,
+        )
+
+        config = DiscoveryConfig()
+        config.database = DatabaseConfig(database="postgres", username="discovery")
+        config.heroku.enabled = True
+        manager = Mock()
+        manager.load_config.return_value = config
+        heroku = {
+            "provider": "heroku",
+            "summary": {"total_apps": 1},
+            "metadata": {"error_count": 0, "errors": []},
+        }
+        with (
+            patch("planetscale_discovery.cli.ConfigManager", return_value=manager),
+            patch("planetscale_discovery.cli.setup_logging", return_value=Mock()),
+            patch(
+                "planetscale_discovery.cli.run_database_discovery",
+                side_effect=ConnectionError("Failed to connect to PostgreSQL"),
+            ),
+            patch(
+                "planetscale_discovery.cli.run_cloud_discovery",
+                return_value={"providers": {"heroku": heroku}, "summary": {}},
+            ),
+            patch("sys.argv", ["cli", command, "--output-dir", str(tmp_path)]),
+        ):
+            if expect_exit:
+                with pytest.raises(SystemExit) as exit_info:
+                    main()
+                assert exit_info.value.code == 1
+            else:
+                main()
+
+        out = capsys.readouterr().out
+        assert "[NOT COLLECTED]  PostgreSQL database" in out
+        if expect_exit:
+            assert "DISCOVERY FAILED: NO RESULTS FILE WRITTEN" in out
+            assert list(tmp_path.glob("*.json")) == []
+        else:
+            assert "DISCOVERY SUMMARY: INCOMPLETE" in out
+            assert "[OK]             Heroku" in out
+            report = json.loads(next(tmp_path.glob("*.json")).read_text())
+            assert report["summary"]["collection_status"] == {
+                "complete": False,
+                "sources": [
+                    {
+                        "source": "database",
+                        "engine": "postgres",
+                        "status": "not_collected",
+                    },
+                    {"source": "heroku", "status": "collected"},
+                ],
+            }
+
+    def test_a_cloud_only_run_that_raised_reports_its_providers(self, tmp_path, capsys):
+        """Catches a cloud-only run that stopped printing no warning."""
+        from planetscale_discovery.config.config_manager import DiscoveryConfig
+
+        config = DiscoveryConfig()
+        config.neon.enabled = True
+        manager = Mock()
+        manager.load_config.return_value = config
+        with (
+            patch("planetscale_discovery.cli.ConfigManager", return_value=manager),
+            patch("planetscale_discovery.cli.setup_logging", return_value=Mock()),
+            patch(
+                "planetscale_discovery.cli.run_cloud_discovery",
+                side_effect=RuntimeError("cloud discovery crashed"),
+            ),
+            patch("sys.argv", ["cli", "cloud", "--output-dir", str(tmp_path)]),
+        ):
+            with pytest.raises(SystemExit) as exit_info:
+                main()
+        assert exit_info.value.code == 1
+        out = capsys.readouterr().out
+        assert "DISCOVERY FAILED: NO RESULTS FILE WRITTEN" in out
+        assert "[NOT COLLECTED]  Neon" in out
+
+    @pytest.mark.parametrize(
+        "gcp_errors, level, message",
+        [
+            (
+                [],
+                "info",
+                "Discovery complete: every requested source was collected",
+            ),
+            (
+                [
+                    {"message": "Failed to analyze VPC networks in us-central1"},
+                    {"message": "Failed to analyze Cloud SQL instances in us-central1"},
+                ],
+                "warning",
+                "Discovery incomplete: GCP incomplete (2 errors); Neon not collected",
+            ),
+        ],
+    )
+    def test_the_log_records_the_verdict(self, tmp_path, gcp_errors, level, message):
+        """Catches a log that says a run with a missing source succeeded, or that
+        lists a collected source as a problem."""
+        from planetscale_discovery.config.config_manager import DiscoveryConfig
+
+        config = DiscoveryConfig()
+        config.aws.enabled = True
+        config.gcp.enabled = True
+        if gcp_errors:
+            config.neon.enabled = True
+        manager = Mock()
+        manager.load_config.return_value = config
+        logger = Mock()
+        providers = {
+            "aws": {
+                "provider": "aws",
+                "summary": {"database_instances": 2},
+                "metadata": {"error_count": 0, "errors": []},
+            },
+            "gcp": {
+                "provider": "gcp",
+                "summary": {"cloud_sql_instances": 1},
+                "metadata": {"error_count": len(gcp_errors), "errors": gcp_errors},
+            },
+        }
+        with (
+            patch("planetscale_discovery.cli.ConfigManager", return_value=manager),
+            patch("planetscale_discovery.cli.setup_logging", return_value=logger),
+            patch(
+                "planetscale_discovery.cli.run_cloud_discovery",
+                return_value={"providers": providers, "summary": {}},
+            ),
+            patch("sys.argv", ["cli", "cloud", "--output-dir", str(tmp_path)]),
+            patch("builtins.print"),
+        ):
+            main()
+
+        assert call(message) in getattr(logger, level).call_args_list
+        logged = [str(c) for c in logger.info.call_args_list]
+        assert not [line for line in logged if "completed successfully" in line]

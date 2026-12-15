@@ -68,6 +68,12 @@ Do not invent flags. Read `./ps-discovery --help` and the guides below.
    `planetscale_discovery_results_<timestamp>.json`. It goes to
    `./discovery_output/`, or to `output.output_dir` when `config.yaml` sets
    it. Send it as described in [What to send to PlanetScale](#what-to-send-to-planetscale).
+3. **Check that it is complete.** The summary printed at the end of the run
+   starts with `DISCOVERY SUMMARY: COMPLETE`, `DISCOVERY SUMMARY: INCOMPLETE`
+   or `DISCOVERY FAILED: NO RESULTS FILE WRITTEN`, and lists each source the
+   run was asked to collect. The report holds the same status under
+   `summary.collection_status`. When it is not complete, do not send the
+   report: fix the errors the run printed and run the tool again.
 
 Review a report before it leaves the customer's organization.
 

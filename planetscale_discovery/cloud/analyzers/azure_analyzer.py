@@ -19,7 +19,7 @@ try:
 except ImportError:
     HAS_AZURE_LIBS = False
 
-from ...common.base_analyzer import CloudAnalyzer
+from ...common.base_analyzer import READ_FAILED, CloudAnalyzer
 from ...common.utils import generate_timestamp
 from .azure_sku_specs import is_arm_sku, sku_specs
 
@@ -299,7 +299,8 @@ class AzureAnalyzer(CloudAnalyzer):
         if status in (401, 403) or code in ("AuthorizationFailed", "Forbidden"):
             self.add_warning(
                 f"Insufficient permissions while {context}: {error}. "
-                "The 'Reader' role on the subscription is enough for discovery."
+                "The 'Reader' role on the subscription is enough for discovery.",
+                code=READ_FAILED,
             )
             return True
 
@@ -321,12 +322,14 @@ class AzureAnalyzer(CloudAnalyzer):
                     ):
                         self.add_warning(
                             f"Failed to list {label} in resource group "
-                            f"{resource_group}: {e}"
+                            f"{resource_group}: {e}",
+                            code=READ_FAILED,
                         )
                 except Exception as e:
                     self.add_warning(
                         f"Failed to list {label} in resource group "
-                        f"{resource_group}: {e}"
+                        f"{resource_group}: {e}",
+                        code=READ_FAILED,
                     )
             return servers
 
@@ -334,9 +337,9 @@ class AzureAnalyzer(CloudAnalyzer):
             servers.extend(client.servers.list())
         except HttpResponseError as e:
             if not self._warn_if_tolerable(e, f"listing {label}"):
-                self.add_warning(f"Failed to list {label}: {e}")
+                self.add_warning(f"Failed to list {label}: {e}", code=READ_FAILED)
         except Exception as e:
-            self.add_warning(f"Failed to list {label}: {e}")
+            self.add_warning(f"Failed to list {label}: {e}", code=READ_FAILED)
 
         return servers
 
@@ -621,7 +624,8 @@ class AzureAnalyzer(CloudAnalyzer):
             except Exception as e:
                 self.add_warning(
                     f"Failed to analyze PostgreSQL Flexible Server "
-                    f"'{getattr(server, 'name', 'unknown')}': {e}"
+                    f"'{getattr(server, 'name', 'unknown')}': {e}",
+                    code=READ_FAILED,
                 )
 
         return servers
@@ -644,7 +648,8 @@ class AzureAnalyzer(CloudAnalyzer):
             except Exception as e:
                 self.add_warning(
                     f"Failed to analyze MySQL Flexible Server "
-                    f"'{getattr(server, 'name', 'unknown')}': {e}"
+                    f"'{getattr(server, 'name', 'unknown')}': {e}",
+                    code=READ_FAILED,
                 )
 
         return servers
@@ -899,12 +904,14 @@ class AzureAnalyzer(CloudAnalyzer):
                     ):
                         self.add_warning(
                             f"Failed to list {label} in resource group "
-                            f"{resource_group}: {e}"
+                            f"{resource_group}: {e}",
+                            code=READ_FAILED,
                         )
                 except Exception as e:
                     self.add_warning(
                         f"Failed to list {label} in resource group "
-                        f"{resource_group}: {e}"
+                        f"{resource_group}: {e}",
+                        code=READ_FAILED,
                     )
             return items
 
@@ -912,9 +919,9 @@ class AzureAnalyzer(CloudAnalyzer):
             items.extend(operations.list_all())
         except HttpResponseError as e:
             if not self._warn_if_tolerable(e, f"listing {label}"):
-                self.add_warning(f"Failed to list {label}: {e}")
+                self.add_warning(f"Failed to list {label}: {e}", code=READ_FAILED)
         except Exception as e:
-            self.add_warning(f"Failed to list {label}: {e}")
+            self.add_warning(f"Failed to list {label}: {e}", code=READ_FAILED)
 
         return items
 
@@ -958,9 +965,11 @@ class AzureAnalyzer(CloudAnalyzer):
                 )
         except HttpResponseError as e:
             if not self._warn_if_tolerable(e, "listing virtual networks"):
-                self.add_warning(f"Failed to list virtual networks: {e}")
+                self.add_warning(
+                    f"Failed to list virtual networks: {e}", code=READ_FAILED
+                )
         except Exception as e:
-            self.add_warning(f"Failed to list virtual networks: {e}")
+            self.add_warning(f"Failed to list virtual networks: {e}", code=READ_FAILED)
 
         return networks
 
@@ -1063,9 +1072,13 @@ class AzureAnalyzer(CloudAnalyzer):
                 )
         except HttpResponseError as e:
             if not self._warn_if_tolerable(e, "listing network security groups"):
-                self.add_warning(f"Failed to list network security groups: {e}")
+                self.add_warning(
+                    f"Failed to list network security groups: {e}", code=READ_FAILED
+                )
         except Exception as e:
-            self.add_warning(f"Failed to list network security groups: {e}")
+            self.add_warning(
+                f"Failed to list network security groups: {e}", code=READ_FAILED
+            )
 
         return groups
 

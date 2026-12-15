@@ -15,7 +15,7 @@ try:
 except ImportError:
     HAS_HEROKU_LIBS = False
 
-from ...common.base_analyzer import CloudAnalyzer
+from ...common.base_analyzer import READ_FAILED, CloudAnalyzer
 from ...common.utils import generate_timestamp
 
 # Static mapping of Heroku Postgres plan suffixes to specifications.
@@ -219,10 +219,14 @@ class HerokuAnalyzer(CloudAnalyzer):
             response = self.session.get(url, headers=headers)
 
             if response.status_code == 429:
-                self.add_warning("Heroku API rate limit reached")
+                self.add_warning("Heroku API rate limit reached", code=READ_FAILED)
                 break
 
             if response.status_code not in (200, 206):
+                self.add_warning(
+                    f"Heroku API error listing {url}: HTTP {response.status_code}",
+                    code=READ_FAILED,
+                )
                 break
 
             items = response.json()
@@ -308,7 +312,7 @@ class HerokuAnalyzer(CloudAnalyzer):
             return app_data
 
         except Exception as e:
-            self.add_warning(f"Failed to analyze app {app_name}: {e}")
+            self.add_warning(f"Failed to analyze app {app_name}: {e}", code=READ_FAILED)
             return None
 
     def _get_postgres_addons(self, app_name: str) -> List[Dict[str, Any]]:
@@ -317,6 +321,10 @@ class HerokuAnalyzer(CloudAnalyzer):
             response = self.session.get(f"{self.api_base_url}/apps/{app_name}/addons")
 
             if response.status_code != 200:
+                self.add_warning(
+                    f"Failed to get add-ons for {app_name}: HTTP {response.status_code}",
+                    code=READ_FAILED,
+                )
                 return []
 
             addons = response.json()
@@ -327,7 +335,9 @@ class HerokuAnalyzer(CloudAnalyzer):
             ]
 
         except Exception as e:
-            self.add_warning(f"Failed to get add-ons for {app_name}: {e}")
+            self.add_warning(
+                f"Failed to get add-ons for {app_name}: {e}", code=READ_FAILED
+            )
             return []
 
     def _build_database_info(self, addon: Dict[str, Any]) -> Dict[str, Any]:

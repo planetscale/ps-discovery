@@ -15,7 +15,7 @@ try:
 except ImportError:
     HAS_SUPABASE_LIBS = False
 
-from ...common.base_analyzer import CloudAnalyzer
+from ...common.base_analyzer import READ_FAILED, CloudAnalyzer
 from ...common.utils import generate_timestamp
 
 
@@ -175,7 +175,10 @@ class SupabaseAnalyzer(CloudAnalyzer):
                 response = self.session.get(f"{self.api_base_url}/projects")
 
                 if response.status_code != 200:
-                    self.add_warning(f"Failed to list projects: {response.status_code}")
+                    self.add_warning(
+                        f"Failed to list projects: {response.status_code}",
+                        code=READ_FAILED,
+                    )
                     return projects
 
                 project_list = response.json()
@@ -236,7 +239,9 @@ class SupabaseAnalyzer(CloudAnalyzer):
             return project_data
 
         except Exception as e:
-            self.add_warning(f"Failed to analyze project {project_ref}: {e}")
+            self.add_warning(
+                f"Failed to analyze project {project_ref}: {e}", code=READ_FAILED
+            )
             return None
 
     def _get_plan_based_specs(self, plan: str) -> Dict[str, Any]:
@@ -290,7 +295,9 @@ class SupabaseAnalyzer(CloudAnalyzer):
             response = self.session.get(f"{self.api_base_url}/projects/{project_ref}")
 
             if response.status_code != 200:
-                self.add_warning(f"Failed to get project details for {project_ref}")
+                self.add_warning(
+                    f"Failed to get project details for {project_ref}", code=READ_FAILED
+                )
                 return None
 
             data = response.json()
@@ -319,7 +326,7 @@ class SupabaseAnalyzer(CloudAnalyzer):
             return project_info
 
         except Exception as e:
-            self.add_warning(f"Error getting project details: {e}")
+            self.add_warning(f"Error getting project details: {e}", code=READ_FAILED)
             return None
 
     def _get_organization_details(self, org_id: str) -> Optional[Dict[str, Any]]:

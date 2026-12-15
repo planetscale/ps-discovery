@@ -23,7 +23,7 @@ try:
 except ImportError:
     HAS_GCP_LIBS = False
 
-from ...common.base_analyzer import CloudAnalyzer
+from ...common.base_analyzer import READ_FAILED, CloudAnalyzer
 from ...common.utils import generate_timestamp
 
 
@@ -254,7 +254,8 @@ class GCPAnalyzer(CloudAnalyzer):
                         )
                     else:
                         self.add_warning(
-                            f"Failed to describe Cloud SQL instance '{name}': {e}"
+                            f"Failed to describe Cloud SQL instance '{name}': {e}",
+                            code=READ_FAILED,
                         )
             return items
 
@@ -303,7 +304,8 @@ class GCPAnalyzer(CloudAnalyzer):
                         )
                     else:
                         self.add_warning(
-                            f"Failed to describe AlloyDB cluster '{name}' in {region}: {e}"
+                            f"Failed to describe AlloyDB cluster '{name}' in {region}: {e}",
+                            code=READ_FAILED,
                         )
             return clusters
 

@@ -260,7 +260,12 @@ Starting PlanetScale discovery
 Successfully authenticated with PlanetScale
 PlanetScale analysis completed. Found 3 Postgres database(s) across 1 organization(s)
 PlanetScale discovery completed. Found 1 organization(s)
-Cloud discovery completed successfully
+Discovery complete: every requested source was collected
+
+============================================================
+DISCOVERY SUMMARY: COMPLETE
+============================================================
+  [OK]             PlanetScale
 ```
 
 Results appear in the JSON report under
@@ -271,7 +276,8 @@ Results appear in the JSON report under
 ### API Rate Limits
 
 The provider stops paginating and records a warning when the API returns
-HTTP 429. Results are then incomplete. Re-run the discovery later.
+HTTP 429. Results are then incomplete, and the summary reports PlanetScale
+as `[INCOMPLETE]`. Re-run the discovery later.
 
 ### Read-Only Access
 

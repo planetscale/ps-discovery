@@ -21,7 +21,7 @@ try:
 except ImportError:
     HAS_AWS_LIBS = False
 
-from ...common.base_analyzer import CloudAnalyzer
+from ...common.base_analyzer import READ_FAILED, CloudAnalyzer
 from ...common.utils import generate_timestamp
 from .aws_metrics import (
     AURORA_ACU_MEMORY_GIB,
@@ -386,7 +386,8 @@ class AWSAnalyzer(CloudAnalyzer):
                         )
                     else:
                         self.add_warning(
-                            f"Failed to describe RDS instance '{name}' in {region}: {e}"
+                            f"Failed to describe RDS instance '{name}' in {region}: {e}",
+                            code=READ_FAILED,
                         )
             return db_instances
 
@@ -426,7 +427,8 @@ class AWSAnalyzer(CloudAnalyzer):
                         )
                     else:
                         self.add_warning(
-                            f"Failed to describe Aurora cluster '{name}' in {region}: {e}"
+                            f"Failed to describe Aurora cluster '{name}' in {region}: {e}",
+                            code=READ_FAILED,
                         )
             return db_clusters
 

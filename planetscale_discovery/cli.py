@@ -17,6 +17,7 @@ from .config.config_manager import (
     resolve_modules,
 )
 from .cloud.discovery import CloudDiscoveryTool
+from .common.base_analyzer import READ_FAILED
 from .common.utils import setup_logging, generate_timestamp
 from . import __version__
 
@@ -1405,13 +1406,15 @@ def main() -> None:
                         )
                     else:
                         logger.info(f"{engine_label} discovery finished")
-                else:
-                    logger.info(f"{engine_label} discovery completed successfully")
             except Exception as e:
                 _handle_database_error(e, logger, config.engine)
                 # Fatal only when database is the sole module; when cloud also
                 # runs, let it proceed.
                 if modules == ["database"]:
+                    print_collection_status(
+                        collection_status(combined_results, config),
+                        results_written=False,
+                    )
                     sys.exit(1)
 
         if "cloud" in modules:
@@ -1419,15 +1422,31 @@ def main() -> None:
             try:
                 cloud_results = run_cloud_discovery(config, args)
                 combined_results["cloud_results"] = cloud_results
-                logger.info("Cloud discovery completed successfully")
             except Exception as e:
                 logger.error(f"Cloud discovery failed: {e}")
                 if modules == ["cloud"]:
+                    print_collection_status(
+                        collection_status(combined_results, config),
+                        results_written=False,
+                    )
                     sys.exit(1)
 
         # Generate combined summary
         summary = generate_combined_summary(combined_results)
+        summary["collection_status"] = status = collection_status(
+            combined_results, config
+        )
         combined_results["summary"] = summary
+        if status["complete"]:
+            logger.info("Discovery complete: every requested source was collected")
+        else:
+            problems = [
+                f"{_source_label(s)} {s['status'].replace('_', ' ')}"
+                + (f" ({s['detail']})" if s.get("detail") else "")
+                for s in status["sources"]
+                if s["status"] != "collected"
+            ]
+            logger.warning(f"Discovery incomplete: {'; '.join(problems)}")
 
         # Generate reports
         output_dir = Path(config.output.output_dir)
@@ -1538,6 +1557,119 @@ def generate_combined_summary(results: Dict[str, Any]) -> Dict[str, Any]:
     return summary
 
 
+PROVIDER_LABELS = {
+    "aws": "AWS",
+    "gcp": "GCP",
+    "azure": "Azure",
+    "supabase": "Supabase",
+    "heroku": "Heroku",
+    "neon": "Neon",
+    "render": "Render",
+    "planetscale": "PlanetScale",
+    "snowflake": "Snowflake",
+}
+ENGINE_LABELS = {
+    "postgres": "PostgreSQL",
+    "mysql": "MySQL",
+    "cockroachdb": "CockroachDB",
+}
+
+
+def collection_status(results: Dict[str, Any], config: Any) -> Dict[str, Any]:
+    """Check the results for every source the run was asked to collect, so a
+    failed source is reported whatever its cause, instead of showing as zeros."""
+    sources: List[Dict[str, Any]] = []
+    modules = config.modules or []
+
+    if "database" in modules:
+        db = results.get("database_results") or {}
+        analysis = db.get("analysis_results") or {}
+        failed = [
+            name
+            for name, result in analysis.items()
+            if isinstance(result, dict) and result.get("status") == "failed"
+        ]
+        source: Dict[str, Any] = {
+            "source": "database",
+            "engine": db.get("engine") or config.engine,
+            "status": "collected",
+        }
+        # An empty result counts too: no module failed, and none ran.
+        if len(failed) == len(analysis):
+            source["status"] = "not_collected"
+        elif failed:
+            source["status"] = "incomplete"
+            source["detail"] = (
+                f"{len(failed)} of {len(analysis)} modules failed: {', '.join(failed)}"
+            )
+        sources.append(source)
+
+    if "cloud" in modules:
+        providers = (results.get("cloud_results") or {}).get("providers") or {}
+        for name in PROVIDER_LABELS:
+            if not getattr(config, name).enabled:
+                continue
+            data = providers.get(name)
+            source = {"source": name, "status": "collected"}
+            if not isinstance(data, dict) or "error" in data:
+                source["status"] = "not_collected"
+            else:
+                metadata = data.get("metadata") or {}
+                errors = (metadata.get("errors") or []) + [
+                    warning
+                    for warning in metadata.get("warnings") or []
+                    if warning.get("code") == READ_FAILED
+                ]
+                if errors:
+                    source["status"] = "incomplete"
+                    source["detail"] = (
+                        f"{len(errors)} error{'s' if len(errors) != 1 else ''}"
+                    )
+            sources.append(source)
+
+    return {
+        "complete": all(s["status"] == "collected" for s in sources),
+        "sources": sources,
+    }
+
+
+def _source_label(source: Dict[str, Any]) -> str:
+    if source["source"] == "database":
+        return f"{ENGINE_LABELS.get(source['engine'], source['engine'])} database"
+    return PROVIDER_LABELS[source["source"]]
+
+
+def print_collection_status(status: Dict[str, Any], results_written: bool) -> None:
+    """Print the header that says whether discovery collected everything asked for."""
+    if status["complete"]:
+        header = "DISCOVERY SUMMARY: COMPLETE"
+    elif results_written:
+        header = "DISCOVERY SUMMARY: INCOMPLETE"
+    else:
+        header = "DISCOVERY FAILED: NO RESULTS FILE WRITTEN"
+    print("\n" + "=" * 60)
+    print(header)
+    print("=" * 60)
+
+    tags = {
+        "collected": "[OK]",
+        "incomplete": "[INCOMPLETE]",
+        "not_collected": "[NOT COLLECTED]",
+    }
+    for source in status["sources"]:
+        label = _source_label(source)
+        if source.get("detail"):
+            label += f": {source['detail']}"
+        print(f"  {tags[source['status']]:<15}  {label}")
+
+    if not status["complete"] and results_written:
+        print("\n  Do not send these results. The error messages above say")
+        print("  what went wrong. Fix them and run ps-discovery again.")
+    elif not status["complete"]:
+        print("\n  The error messages above say what went wrong.")
+        print("  Fix them and run ps-discovery again.")
+
+
 def print_discovery_summary(summary: Dict[str, Any]) -> None:
     """Print discovery summary to console.
 
@@ -1545,9 +1677,7 @@ def print_discovery_summary(summary: Dict[str, Any]) -> None:
     so it works the same whether the run was config-driven or used an explicit
     subcommand.
     """
-    print("\n" + "=" * 60)
-    print("DISCOVERY SUMMARY")
-    print("=" * 60)
+    print_collection_status(summary["collection_status"], results_written=True)
 
     if summary.get("database_summary"):
         db_summary = summary["database_summary"]
