@@ -2,8 +2,9 @@
 
 ## Overview
 
-Workload capture records a PostgreSQL query workload over a few days and writes
-it as a bundle of files. The PlanetScale migration team uses that bundle to plan
+Workload capture records a PostgreSQL or MySQL query workload over a few days
+and writes it as a bundle of files. [MySQL](#mysql) describes what is different
+on MySQL. The PlanetScale migration team uses that bundle to plan
 a sharding scheme for a migration to [PlanetScale Neki](https://neki.dev).
 Sharding decisions need the query workload, not only the schema.
 
@@ -1164,6 +1165,272 @@ README's caveats. The file's format, the hashing rules and every reason a column
 is left out are in
 [Workload Bundle Format](workload-bundle.md#value-distributions).
 
+## MySQL
+
+Workload capture also runs on MySQL 8.0 and later. The commands, the session
+directory, the exit codes and the schedule are the same as on PostgreSQL. What
+the tool reads, the setup and the bundle are different.
+
+### What it reads on MySQL
+
+| Source | What the tool takes |
+| --- | --- |
+| `performance_schema.events_statements_summary_by_digest` | For each normalized statement: its digest text, calls, total time, rows sent, rows examined and rows affected |
+| `performance_schema.events_statements_summary_global_by_event_name` | The counts of three kinds of statement that have no usable digest text: prepared statements run over the binary protocol, SQL `EXECUTE` statements, and statements inside stored programs |
+| `performance_schema.global_status` | `Uptime` and `Performance_schema_digest_lost` |
+| `SHOW CREATE TABLE` | The definition of each base table in scope, for `schema.sql` |
+
+The tool never reads `QUERY_SAMPLE_TEXT`, which holds a statement with its
+values, and it never reads a row of your tables. MySQL replaces each literal in
+a digest with `?` and each list of values with `(...)`. The tool then redacts
+each digest text as it redacts statement text on PostgreSQL.
+
+The tool changes no server setting. It does not empty the digest table, and it
+does not turn on a consumer or an instrument.
+
+### Set up MySQL
+
+1. Turn on workload capture in the `mysql:` section of the config file.
+   `capture_log` reads the slow log: see [Record statements with their values
+   from the slow log](#record-statements-with-their-values-from-the-slow-log).
+   `distributions` reads histograms: see [Record the histograms of chosen
+   columns](#record-the-histograms-of-chosen-columns).
+
+   ```yaml
+   engine: mysql
+   mysql:
+     host: db.example.com
+     workload:
+       enabled: true
+       schemas: [shop]   # Optional. Default: mysql.database, else every database
+   ```
+
+2. Create a role for the capture. `REFERENCES` lets the role read table
+   definitions, and no row. Grant it on each database in scope.
+
+   ```sql
+   CREATE USER 'planetscale_workload'@'%' IDENTIFIED BY '...';
+   GRANT REFERENCES ON shop.* TO 'planetscale_workload'@'%';
+   GRANT SELECT ON performance_schema.* TO 'planetscale_workload'@'%';
+   ```
+
+3. Check that `performance_schema` counts statement digests. `init --check`
+   reports each setting. The capture needs:
+   - `performance_schema = ON`. A change needs a server restart. On RDS and
+     Aurora, set it in the DB parameter group. On Cloud SQL, set the database
+     flag.
+   - The consumers `global_instrumentation`, `thread_instrumentation` and
+     `statements_digest`. All three are on by default.
+   - The statement instruments of each kind that `workload.csv` keeps,
+     enabled and timed: `statement/sql/select`, `insert`, `insert_select`,
+     `update`, `update_multi`, `delete`, `delete_multi`, `replace` and
+     `replace_select`, each under `statement/sql/`. All nine are on by
+     default.
+
+   To turn the consumers and instruments on until the next restart:
+
+   ```sql
+   UPDATE performance_schema.setup_consumers SET enabled = 'YES'
+     WHERE name IN ('global_instrumentation', 'thread_instrumentation', 'statements_digest');
+   UPDATE performance_schema.setup_instruments SET enabled = 'YES', timed = 'YES'
+     WHERE name LIKE 'statement/sql/%';
+   ```
+
+   To keep them after a restart, set
+   `performance-schema-consumer-statements-digest=ON` and
+   `performance-schema-instrument='statement/sql/%=ON'` in the server's
+   configuration.
+
+4. Capture the primary. `init` stops on a server with `read_only` on
+   ([E107](#e107-replica_target)) unless you pass `--allow-replica`.
+
+The digest table holds `performance_schema_digests_size` rows, 10000 by
+default. When the table is full, a new statement is counted only in one
+overflow row that has no text ([W222](#w222-digest_table_full)). The settings
+`max_digest_length` and `performance_schema_max_digest_length` limit the length
+of each digest, 1024 bytes by default ([W224](#w224-digest_text_cut)). A change
+to any of the three needs a server restart.
+
+### What the MySQL bundle holds
+
+`finalize` writes `workload.csv`, `schema.sql`, `manifest.json`,
+`coverage.json` and `README.md`, `burst.csv` when `capture_log` is on, and
+`histograms.tsv` when distributions are declared.
+[Workload bundle format](workload-bundle.md#mysql-bundle) describes each file.
+
+`workload.csv` keeps only `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `REPLACE`
+statements, a query in parentheses such as `(SELECT ...) UNION (SELECT ...)`
+included, that name a table in `schema.sql`: a table named with its database
+counts when that database and table were captured, and a table named alone
+counts when it was captured in the statement's default database. A digest text
+that ends with `...`, or that is 90% or more of the length limit in bytes, may
+be cut, so it is left out too. `coverage.json` and the
+README count the statements left out, by reason.
+
+What leaves your database: the digest texts, which hold no values, the counts,
+and the definitions of the tables in scope. With `capture_log` on, `burst.csv`
+also holds statements with their literal values. With distributions declared,
+`histograms.tsv` holds the declared columns' histograms with their values. A
+table definition can hold a
+literal that its author wrote, such as `DEFAULT 'pending'`. That is schema, not
+a value read from a row. `SHOW CREATE TABLE` also gives each table's next
+`AUTO_INCREMENT` value, which comes from the rows, so `schema.sql` leaves that
+table option out.
+
+### What the digest table cannot show
+
+- A prepared statement that a driver runs over the binary protocol has no
+  digest row. MySQL counts it only under `statement/com/Execute`. For example,
+  Go's go-sql-driver/mysql with its default settings prepares each statement
+  that has arguments. `coverage.json` counts these statements, and
+  [W223](#w223-statements_without_digest) reports them.
+- A statement inside a stored procedure has no digest. Only the `CALL` has one.
+- A digest holds no values, so it cannot show which values a statement reads.
+
+The slow log shows the first and the last of these. See the next section.
+
+### Record statements with their values from the slow log
+
+`capture_log` reads MySQL's slow query log as well. With `long_query_time = 0`,
+the slow log holds every statement the server ran, with its literal values, its
+connection and its timing. It records a prepared statement run over the binary
+protocol, and an SQL `EXECUTE`, with its values filled in, so it holds the
+statements that the digest table cannot describe. It does not record the
+statements inside a stored program, only the `CALL`.
+
+**This puts literal values in the bundle.** `finalize` writes them to
+`burst.csv`: each statement of each log window, as the server ran it, such as
+`SELECT * FROM orders WHERE email = 'ann@example.com'`. `init` says so when
+`capture_log` is on, and so does the bundle README. Passwords in
+`CREATE USER` and `ALTER USER` are already `<secret>` in the slow log, and
+those statements name no captured table, so they are left out.
+
+`burst.csv` keeps each statement that names a captured table, and leaves out
+the rest: monitoring, this tool's own statements, and statements on other
+databases, inside a kept transaction too. `BEGIN`, `START TRANSACTION`,
+`COMMIT`, `ROLLBACK` and `SET autocommit` are kept where they open or close a
+transaction that holds a kept statement, so the migration team can frame each
+transaction per connection. A transaction with no kept statement leaves
+nothing in the file.
+
+A `collect` that reads a file writes each statement to the session as it reads
+it, and `finalize` writes `burst.csv` one statement at a time, so neither holds
+a window in memory. A `collect` that reads `mysql.slow_log` holds its window,
+at most the 200,000 newest rows, while it reads it.
+
+Turn the slow log on for the capture. The tool changes no setting:
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| `slow_query_log` | `ON` | The server writes no slow log otherwise ([W228](#w228-slow_log_off)) |
+| `long_query_time` | `0` | Above 0, only slower statements are logged, so transactions are incomplete ([W229](#w229-slow_log_partial)) |
+| `min_examined_row_limit` | `0` | Above 0, a statement that reads fewer rows is not logged (W229) |
+| `log_output` | `FILE` or `TABLE` | `FILE` for `capture_log_source: file`, `TABLE` for `table` ([W230](#w230-slow_log_table_unavailable)) |
+
+On a server you manage, `SET GLOBAL` changes each one without a restart. On RDS
+and Aurora, set them in the DB parameter group. They need no reboot. On Cloud
+SQL, set the database flags. On Azure Flexible Server, set the server
+parameters and turn on server logs.
+
+There are two sources:
+
+- **`capture_log_source: file`** reads an exported slow log file. Export the
+  window and point `capture_log_file` at it before each `collect`. A file is
+  read once in a session, because a second read would count each statement
+  twice. One `collect` reads a file of up to 2 GB. On Azure, use the server log files: the
+  diagnostic settings cut each statement at 2,048 characters. When `collect`
+  cannot connect, it still reads the file, takes no snapshot, and says so.
+  `finalize` places a window between the capture's first and last snapshots,
+  so it needs at least two collects that reached the server.
+- **`capture_log_source: table`** reads `mysql.slow_log` over the tool's own
+  connection, for the `capture_log_seconds` (600 by default) before each
+  snapshot. It needs no export. Grant the capture role
+  `SELECT ON mysql.slow_log`. The table uses the CSV engine and has no index,
+  so each read scans the whole table and sorts the rows it reads. Empty it
+  before the capture, so that each read is short: `TRUNCATE mysql.slow_log`
+  on a server you manage, or `CALL mysql.rds_rotate_slow_log` on RDS and
+  Aurora.
+  A window holds at most 200,000 statements: the newest
+  ([W231](#w231-slow_log_row_cap)). On RDS, the table moves to
+  `mysql.slow_log_backup` when it passes 20% of storage or 10 GB, and on Aurora
+  it is emptied, so a window around that moment can miss statements.
+
+```yaml
+mysql:
+  workload:
+    enabled: true
+    capture_log: true
+    capture_log_source: table      # or file
+    capture_log_seconds: 600       # table only
+    # capture_log_file: ./slow.log # file only
+```
+
+With `long_query_time = 0` the slow log grows quickly. Keep the cron interval
+longer than `capture_log_seconds`, and set the four settings back after
+`finalize`, which reminds you.
+
+### Record the histograms of chosen columns
+
+A sharding scheme is planned from where values fall. On MySQL, the record of
+that is a column's histogram in `information_schema.COLUMN_STATISTICS`.
+Declare the columns your migration engineer names, as on PostgreSQL:
+
+```yaml
+mysql:
+  workload:
+    enabled: true
+    distributions:
+      by_column:            # Every table in scope that has this column
+        - customer_id
+      explicit:             # Or one database.table.column
+        - shop.orders.status
+```
+
+`init` and each `collect` read the histograms of those columns, and `finalize`
+writes the latest reading to `histograms.tsv`. A `collect` whose snapshot
+failed reads none and keeps the earlier reading.
+
+**This puts values in the bundle.** A histogram's buckets hold the column's
+values, such as each `status` with how often it occurs. MySQL writes a string
+value in base64, which is not encryption. The values ship verbatim: the
+migration team hashes them when it reads them, so `hash_values` is refused on
+MySQL. `init` lists each column before the capture starts, and the bundle
+README names the file.
+
+Only the declared columns are read. A role that can read a table's metadata
+can read every histogram on that table, so the grant cannot limit what leaves.
+The tool asks for each declared column by name and drops anything else.
+
+MySQL builds a histogram only when someone runs `ANALYZE TABLE ... UPDATE
+HISTOGRAM`. The tool never runs it, because the optimizer uses a histogram as
+soon as it exists, and a plan can change. For a declared column with no
+histogram, `init` gives the command ([W232](#w232-histogram_missing)):
+
+```sql
+ANALYZE TABLE `shop`.`orders` UPDATE HISTOGRAM ON `status`, `customer_id` WITH 1024 BUCKETS;
+```
+
+1024 buckets is the most MySQL allows. A column with 1024 values or fewer then
+gets a singleton histogram, with how often each value occurs. A column with
+more values gets an equi-height histogram of ranges. MySQL builds it from a
+sample of the rows when the column does not fit in
+`histogram_generation_max_mem_size`. To remove a histogram after the capture:
+
+```sql
+ANALYZE TABLE `shop`.`orders` DROP HISTOGRAM ON `status`, `customer_id`;
+```
+
+`init` stops with exit code 1 on a column whose type the migration planner
+cannot read from a histogram: `enum`, `set`, `bit`, `time`, `timestamp`, and
+the binary and blob types. Their histograms list ordinals, integers or a time
+in an unstated zone, not the values a query binds. When such a column comes
+into scope after `init`, for example through `by_column` on a new table,
+`collect` does not read it and the bundle README names it. Only base tables
+count:
+MySQL keeps no histogram on a view, so `by_column` does not match a view's
+column. Histograms need MySQL 8.0 or later, and `init` stops with exit code 5
+when it cannot read them.
+
 ## Exit codes
 
 A cron wrapper must be able to tell a real fault from a finished capture.
@@ -1185,7 +1452,8 @@ saying what it means and what to do about it.
 `W2xx` does not. The capture continues and the result carries a qualification.
 
 There is no middle case. A sharding scheme is planned from your query workload,
-and `pg_stat_statements` is the only place that workload exists. A run that
+and `pg_stat_statements` is the only place that workload exists. On MySQL,
+the `performance_schema` statement digests are that place. A run that
 cannot read it has nothing to plan against, so it fails rather than producing a
 bundle nobody can use.
 
@@ -1264,6 +1532,50 @@ shard key. Capture the primary instead. If you mean to measure this replica's
 traffic, pass `--allow-replica` to `init`; the same code is then reported as a
 warning and the capture continues.
 
+On MySQL, `init` treats a server with `read_only` on as a replica, because
+replicas usually run with it on. The digest table is per server, as
+`pg_stat_statements` is.
+
+### E112 performance_schema_off
+
+`performance_schema` is off on this MySQL server. The server then keeps no
+statement digests, so there is no record of the query workload.
+
+Set `performance_schema = ON` in the server's configuration and restart the
+server. On RDS and Aurora, set it in the DB parameter group. On Cloud SQL, set
+the `performance_schema` database flag. Then run `init` again.
+
+### E113 statement_digests_off
+
+`performance_schema` is on, but a consumer or a statement instrument that the
+digest table needs is off, so the table does not count those statements. The
+message names each one.
+
+Turn them on as [Set up MySQL](#set-up-mysql) shows, then run `init` again. A
+change made with `UPDATE performance_schema.setup_consumers` or
+`setup_instruments` lasts until the server restarts, so also set it in the
+server's configuration.
+
+### E114 digests_unreadable
+
+The role cannot read `performance_schema`. The message gives the error from the
+server.
+
+Grant the capture role `SELECT ON performance_schema.*`, as
+[Set up MySQL](#set-up-mysql) shows. The grant lets the role read the server's
+statistics, and no row of your tables. Then run `init` again.
+
+### E115 vtgate
+
+The server is Vitess's vtgate. vtgate sends a `performance_schema` read to one
+shard, so the digest table it returns holds the statements of that shard only,
+and a capture through it would describe part of the workload as the whole. The
+tool takes the server for vtgate when `@@version` contains `Vitess` or when
+`@@version_comment` is vtgate's build string.
+
+Connect to a MySQL server directly, not through vtgate. On a sharded keyspace,
+the workload is the statements of every shard's server.
+
 ### W201 nested_statements_not_tracked
 
 `pg_stat_statements.track` is set to `top`, so a statement executed inside a
@@ -1323,7 +1635,9 @@ timeout. If every tick reports it, treat it as
 The statistics views returned no table at all.
 
 Either the database is empty, or `workload.schemas` in the config names schemas
-that do not exist. Check the spelling, and note that the setting is case
+that do not exist. On MySQL, `init` found no base table in the databases in
+scope: `mysql.workload.schemas`, else `mysql.database`, else every database
+except the system databases. Check the spelling, and note that the setting is case
 sensitive.
 
 ### W207 statistics_not_readable
@@ -1366,6 +1680,11 @@ not resolve; check
 `SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
 WHERE e.extname = 'pg_stat_statements'`. If it is a permission error, see
 [E105](#e105-unreadable).
+
+On MySQL, either the digest table could not be read, and the snapshot is stored
+as failed, which merging skips, or the statement counts by event name could not
+be read, and the snapshot is kept without them. Check that the role still has
+`SELECT ON performance_schema.*`.
 
 ### W211 row_cap_reached
 
@@ -1475,6 +1794,141 @@ The next `collect` tries again, because the copy is still missing. The bundle
 still dates the change, because the snapshot holds the fingerprint. The copy
 matters only when `finalize` cannot connect: `finalize` then renders an older
 stored schema, and the README says which one.
+
+### W222 digest_table_full
+
+The MySQL digest table is full. A statement that first ran after the table
+filled has no row of its own: MySQL counts it only in one overflow row, which
+has no text, and in `Performance_schema_digest_lost`. Such statements are not in
+`workload.csv`.
+
+The table holds `performance_schema_digests_size` rows, 10000 by default. Raise
+the setting, which needs a server restart, or empty the table with
+`TRUNCATE performance_schema.events_statements_summary_by_digest` before you
+start a new capture. The tool never empties the table itself, because other
+tools on the server can read it.
+
+### W223 statements_without_digest
+
+Some MySQL statements ran without a usable digest text. The message gives three
+counts: prepared statements run over the binary protocol, SQL `EXECUTE`
+statements, and statements inside stored programs. It also gives the digest
+calls to compare them with.
+
+A small share needs no action. A large binary-protocol share means the
+application's driver prepares its statements on the server, so the digests miss
+that traffic. Tell your PlanetScale contact. Many drivers can send statements as
+text instead, such as Go's go-sql-driver/mysql with `interpolateParams=true`.
+
+### W224 digest_text_cut
+
+Some MySQL digest texts end with `...`, or are 90% or more of the digest length
+limit in bytes. MySQL adds `...` to a text it cut at `max_digest_length`, but
+not always, and never to a copy cut at `performance_schema_max_digest_length`,
+so such a text can end in the middle of the statement. These statements are
+left out of `workload.csv` and counted in `coverage.json`.
+
+Raise `max_digest_length` and `performance_schema_max_digest_length`, which are
+1024 bytes by default. Both need a server restart, and the capture then starts
+again in a new session.
+
+### W225 server_restarted
+
+The MySQL server restarted between two snapshots. Its counters started again
+from zero, so the statements that ran between the earlier snapshot and the
+restart are not counted.
+
+The tool finds a restart when the uptime grew less than the time between the
+two snapshots. Each snapshot reads the clock and the uptime in one statement.
+A restart empties the digest table, so a row that the later snapshot holds and
+that was first seen before the earlier snapshot proves there was no restart.
+The intervals before and after are still measured. If restarts
+are frequent, collect more often, so that each restart loses a shorter time.
+
+### W226 server_changed
+
+Two consecutive MySQL snapshots came from different servers: their
+`server_uuid` differs, as after a failover. The interval between them is
+skipped, because the later server's counters started at a time the tool cannot
+place.
+
+Make sure the host in the config file always reaches the primary, for example
+through the cluster endpoint on Aurora. The intervals before and after the
+change are still measured.
+
+### W227 statement_timing_off
+
+A MySQL statement instrument counts statements but does not time them, so their
+total time in `workload.csv` is 0. The message names each instrument. Their
+calls and rows are still counted. `init` checks the instruments, and the
+bundle's README names those that were not timed then.
+
+Turn timing on with `UPDATE performance_schema.setup_instruments SET timed =
+'YES' WHERE name LIKE 'statement/sql/%'`, and set it in the server's
+configuration too, so that it lasts after a restart.
+
+### W228 slow_log_off
+
+`capture_log` is on, but `slow_query_log` is `OFF`, so the server writes no slow
+log and the windows hold no statements. `init`, `init --check` and each
+`collect` with `capture_log_source: table` report it.
+
+Set `slow_query_log = ON`, as [Record statements with their values from the
+slow log](#record-statements-with-their-values-from-the-slow-log) shows. It
+needs no restart.
+
+### W229 slow_log_partial
+
+The slow log holds only some statements: those that ran `long_query_time`
+seconds or longer, or that read `min_examined_row_limit` rows or more. The
+others are missing from `burst.csv`, so its transactions are incomplete and its
+values are a biased sample.
+
+Set `long_query_time = 0` and `min_examined_row_limit = 0` for the capture.
+Neither needs a restart. Set them back after `finalize`.
+
+### W230 slow_log_table_unavailable
+
+`capture_log_source` is `table`, but the tool cannot read statements from
+`mysql.slow_log`. Either `log_output` does not include `TABLE`, so the server
+writes nothing to the table, or the capture role cannot read it. The message
+says which, and a `collect` that cannot read the table still takes its
+snapshot.
+
+Add `TABLE` to `log_output`, or grant the capture role
+`SELECT ON mysql.slow_log`. Or export the slow log file and set
+`capture_log_source: file`.
+
+### W231 slow_log_row_cap
+
+`mysql.slow_log` held more than 200,000 statements in the `capture_log_seconds`
+before a snapshot. The window holds the newest 200,000, so it starts later than
+asked. `coverage.json` gives each window's start and end.
+
+Lower `capture_log_seconds` so that a window fits, or export the slow log file
+and set `capture_log_source: file`.
+
+### W232 histogram_missing
+
+A column declared under `mysql.workload.distributions` has no histogram, so
+`histograms.tsv` leaves it out. MySQL builds a histogram only on request. `init`
+reports it with the command, and the bundle README names each column that had
+none at the last `collect`.
+
+Run the `ANALYZE TABLE ... UPDATE HISTOGRAM` command that `init` printed, then
+the next `collect` reads the histogram. See [Record the histograms of chosen
+columns](#record-the-histograms-of-chosen-columns), which says how a histogram
+can change the optimizer's plans.
+
+### W233 log_windows_overlap
+
+Two `collect` runs came closer together than `capture_log_seconds`, so their
+slow log windows overlap and both read the statements in the overlap.
+`finalize` keeps each of those statements once, in the earlier window, and
+`coverage.json` counts them under `statements_in_overlaps`.
+
+Nothing is lost. To read each statement once at collect, keep the cron
+interval longer than `capture_log_seconds`, or lower `capture_log_seconds`.
 
 ## What the capture cannot see
 

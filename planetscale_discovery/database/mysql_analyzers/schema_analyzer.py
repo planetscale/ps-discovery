@@ -9,7 +9,10 @@ where information_schema is scoped to the current database context.
 
 from typing import Dict, Any, List
 
-from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
+from planetscale_discovery.common.base_analyzer import (
+    QUERY_FAILED,
+    DatabaseAnalyzer,
+)
 
 SYSTEM_DATABASES = frozenset(
     [
@@ -23,9 +26,43 @@ SYSTEM_DATABASES = frozenset(
 )
 
 
+def _is_vtgate(version: Any, version_comment: Any) -> bool:
+    """Whether the server is Vitess's vtgate.
+
+    vtgate gives @@version the suffix -Vitess, unless an operator sets another
+    version. It answers @@version_comment with its own build string, such as
+    "Version: 22.0.0 (Git revision 1a2b3c branch 'main') built on ...", which
+    no MySQL server gives.
+    """
+    if "vitess" in str(version or "").lower():
+        return True
+    comment = str(version_comment or "")
+    return comment.startswith("Version: ") and "(Git revision " in comment
+
+
+# The MySQL errors for a table that does not exist: ER_NO_SUCH_TABLE, and
+# ER_UNKNOWN_TABLE, which a missing information_schema table gives.
+MISSING_TABLE_ERRORS = (1146, 1109)
+
+
 def _quote_identifier(ident: str) -> str:
     """Quote a MySQL identifier, doubling any embedded backticks per MySQL rules."""
     return "`" + ident.replace("`", "``") + "`"
+
+
+def _is_missing_table(error: Exception) -> bool:
+    """True when the error says that a table does not exist.
+
+    PyMySQL puts the error number first in the exception's args. The text is
+    read too, for an error with another number or with none, and that match
+    works only for an English message. A permission error names its table
+    too ("SELECT command denied to user ... for table 'check_constraints'"),
+    so the table's name in the text does not show that the table is missing.
+    """
+    if error.args and error.args[0] in MISSING_TABLE_ERRORS:
+        return True
+    text = str(error).lower()
+    return "doesn't exist" in text or "unknown table" in text
 
 
 def _dedupe_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -95,11 +132,14 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
 
         # Normal path: single-query results cover all databases
         routines = self._get_routine_analysis()
+        indexes = self._get_index_analysis()
+        self._attach_index_io_counters(indexes)
         results = {
             "database_catalog": database_list,
             "table_analysis": tables,
             "column_analysis": self._get_column_analysis(),
-            "index_analysis": self._get_index_analysis(),
+            "column_statistics": self._get_column_statistics(),
+            "index_analysis": indexes,
             "view_analysis": self._get_view_analysis(),
             "routine_analysis": routines,
             "function_analysis": routines,
@@ -182,6 +222,7 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
             "database_catalog": database_list,
             "table_analysis": [],
             "column_analysis": [],
+            "column_statistics": [],
             "index_analysis": [],
             "view_analysis": [],
             "routine_analysis": [],
@@ -210,6 +251,7 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
 
                 merged["table_analysis"].extend(self._get_table_analysis())
                 merged["column_analysis"].extend(self._get_column_analysis())
+                merged["column_statistics"].extend(self._get_column_statistics())
                 merged["index_analysis"].extend(self._get_index_analysis())
                 merged["view_analysis"].extend(self._get_view_analysis())
                 routines = self._get_routine_analysis()
@@ -246,6 +288,14 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
             key=lambda t: t.get("total_size_bytes", 0), reverse=True
         )
 
+        # A server that scopes information_schema to one database is a proxy,
+        # such as Vitess, in front of other servers. Its performance_schema is
+        # not known to count the I/O of every server behind it.
+        self.add_warning(
+            "Index io_counters were not collected, because information_schema "
+            "is scoped to one database, as it is through a proxy such as Vitess"
+        )
+
         return merged
 
     def _user_databases_filter(self, col: str = "table_schema") -> str:
@@ -274,7 +324,12 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
             all_dbs = [row[0] for row in rows]
             return [db for db in all_dbs if db.lower() not in SYSTEM_DATABASES]
         except Exception as e:
-            self.add_error(f"Failed to get database list: {e}", e)
+            self.add_error(
+                f"Failed to get database list: {e}",
+                e,
+                section="database_catalog",
+                code=QUERY_FAILED,
+            )
             return []
 
     def _get_table_analysis(self) -> List[Dict[str, Any]]:
@@ -310,7 +365,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 AND {self._user_databases_filter('t.table_schema')}
                 ORDER BY total_size_bytes DESC, t.table_name ASC
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="table_analysis"
+            )
         except Exception as e:
             self.add_error(f"Failed to get table analysis: {e}", e)
             return []
@@ -335,10 +392,165 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 GROUP BY s.table_schema, s.table_name, s.index_name, s.index_type, s.non_unique, s.nullable
                 ORDER BY s.table_schema, s.table_name, s.index_name
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="index_analysis"
+            )
         except Exception as e:
             self.add_error(f"Failed to get index analysis: {e}", e)
             return []
+
+    def _get_column_statistics(self) -> List[Dict[str, Any]]:
+        """Estimate the distinct values of each column that leads an index.
+
+        InnoDB estimates the distinct values of each prefix of an index, and
+        information_schema.statistics reports that estimate as the cardinality
+        of each key part. The cardinality of the first key part is therefore
+        the estimate for the leading column alone. A column that leads several
+        indexes gets the largest estimate.
+
+        Three kinds of key part are left out. A prefix key part, such as
+        KEY (name(10)), counts distinct prefixes, not values. A functional key
+        part names no column. A cardinality of 0 or NULL comes from an empty
+        table or from an index with no statistics yet, and says nothing about
+        the values.
+        """
+        query = f"""
+            SELECT
+                s.table_schema AS schema_name,
+                s.table_name AS table_name,
+                s.column_name AS column_name,
+                MAX(s.cardinality) AS n_distinct
+            FROM information_schema.statistics s
+            WHERE {self._user_databases_filter('s.table_schema')}
+                AND s.seq_in_index = 1
+                AND s.column_name IS NOT NULL
+                AND s.sub_part IS NULL
+                AND s.cardinality > 0
+            GROUP BY s.table_schema, s.table_name, s.column_name
+            ORDER BY s.table_schema, s.table_name, s.column_name
+        """
+        return self.execute_query(
+            query, self._filter_params, section="column_statistics"
+        )
+
+    def _attach_index_io_counters(self, indexes: List[Dict[str, Any]]) -> None:
+        """Add the row operations of each index from performance_schema.
+
+        table_io_waits_summary_by_index_usage counts, for each index, the rows
+        fetched through it and the rows updated and deleted through it. The
+        counts start when the server starts or when someone truncates the
+        table. MySQL counts no index scans: a range read that returns 30 rows
+        adds 30 fetches, so the counts are not idx_scan.
+
+        An index gets io_counters only when performance_schema has a row for
+        it. The server adds the row when it first opens the table, so an index
+        of a table that no statement used since the start gets none. When the
+        instrument or the consumer is off, the counts can be stale, so no
+        index gets io_counters and a warning says why.
+
+        Vitess's vtgate sends a performance_schema read to one shard, so on a
+        sharded keyspace the counts are those of one shard. The settings are
+        read in three queries, so that each failure has its own reason. The
+        first reads only @@version and @@version_comment, which vtgate answers
+        itself. The second reads @@performance_schema, and needs no grant. Only
+        the third reads performance_schema, and needs SELECT on it.
+        """
+        server = self.execute_query_single(
+            "SELECT @@version AS version, @@version_comment AS version_comment",
+            section="index_analysis",
+        )
+        if not server:
+            self.add_warning(
+                "Index io_counters were not collected, because the server's "
+                "version could not be read"
+            )
+            return
+        if _is_vtgate(server.get("version"), server.get("version_comment")):
+            self.add_warning(
+                "Index io_counters were not collected, because the server is "
+                "Vitess's vtgate, which reads performance_schema on one shard only"
+            )
+            return
+        switch = self.execute_query_single(
+            "SELECT @@performance_schema AS enabled", section="index_analysis"
+        )
+        if not switch:
+            self.add_warning(
+                "Index io_counters were not collected, because "
+                "@@performance_schema could not be read"
+            )
+            return
+        if str(switch.get("enabled")) != "1":
+            self.add_warning(
+                "Index io_counters were not collected, because "
+                "performance_schema is off. Turning it on needs a server restart"
+            )
+            return
+        state = self.execute_query_single(
+            """
+            SELECT
+                (SELECT enabled FROM performance_schema.setup_instruments
+                    WHERE name = 'wait/io/table/sql/handler') AS instrument,
+                (SELECT enabled FROM performance_schema.setup_consumers
+                    WHERE name = 'global_instrumentation') AS consumer
+            """,
+            section="index_analysis",
+        )
+        if not state:
+            self.add_warning(
+                "Index io_counters were not collected, because the "
+                "performance_schema settings could not be read. The role needs "
+                "SELECT on performance_schema"
+            )
+            return
+        disabled = [
+            name
+            for name, value in (
+                ("the instrument wait/io/table/sql/handler", state.get("instrument")),
+                ("the consumer global_instrumentation", state.get("consumer")),
+            )
+            if str(value).upper() != "YES"
+        ]
+        if disabled:
+            self.add_warning(
+                "Index io_counters were not collected, because "
+                f"{' and '.join(disabled)} in performance_schema is off"
+            )
+            return
+
+        rows = self.execute_query(
+            f"""
+            SELECT
+                object_schema AS schema_name,
+                object_name AS table_name,
+                index_name,
+                count_fetch,
+                count_update,
+                count_delete
+            FROM performance_schema.table_io_waits_summary_by_index_usage
+            WHERE object_type = 'TABLE'
+                AND index_name IS NOT NULL
+                AND {self._user_databases_filter('object_schema')}
+            """,
+            self._filter_params,
+            section="index_analysis",
+        )
+        counters = {
+            (row["schema_name"], row["table_name"], row["index_name"]): {
+                "rows_fetched": int(row["count_fetch"]),
+                "rows_updated": int(row["count_update"]),
+                "rows_deleted": int(row["count_delete"]),
+            }
+            for row in rows
+        }
+        for index in indexes:
+            key = (
+                index.get("schema_name"),
+                index.get("table_name"),
+                index.get("index_name"),
+            )
+            if key in counters:
+                index["io_counters"] = dict(counters[key])
 
     def _get_view_analysis(self) -> List[Dict[str, Any]]:
         try:
@@ -355,7 +567,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 WHERE {self._user_databases_filter()}
                 ORDER BY table_schema, table_name
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="view_analysis"
+            )
         except Exception as e:
             self.add_error(f"Failed to get view analysis: {e}", e)
             return []
@@ -386,7 +600,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 WHERE {self._user_databases_filter('routine_schema')}
                 ORDER BY routine_schema, routine_type, routine_name
             """
-            routines = self.execute_query(query, self._filter_params)
+            routines = self.execute_query(
+                query, self._filter_params, section="routine_analysis"
+            )
         except Exception as e:
             self.add_error(f"Failed to get routine analysis: {e}", e)
             return []
@@ -412,7 +628,12 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 raise_on_error=True,
             )
         except Exception as e:
-            self.add_error(f"Failed to get routine parameters: {e}", e)
+            self.add_error(
+                f"Failed to get routine parameters: {e}",
+                e,
+                section="routine_analysis",
+                code=QUERY_FAILED,
+            )
             for routine in routines:
                 routine["parameters"] = None
             return routines
@@ -485,7 +706,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 WHERE {self._user_databases_filter('trigger_schema')}
                 ORDER BY trigger_schema, event_object_table, action_timing, event_manipulation, action_order
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="trigger_analysis"
+            )
         except Exception as e:
             self.add_error(f"Failed to get trigger analysis: {e}", e)
             return []
@@ -515,7 +738,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 WHERE {self._user_databases_filter('tc.constraint_schema')}
                 ORDER BY tc.constraint_schema, tc.table_name, tc.constraint_name, kcu.ordinal_position
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="constraint_analysis"
+            )
         except Exception as e:
             self.add_error(f"Failed to get constraint analysis: {e}", e)
             return []
@@ -540,7 +765,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 AND {self._user_databases_filter()}
                 ORDER BY table_schema, table_name, partition_ordinal_position
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="partition_analysis"
+            )
         except Exception as e:
             self.add_error(f"Failed to get partition analysis: {e}", e)
             return []
@@ -563,7 +790,12 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
         try:
             rows = self._column_analysis_query(with_generation_expression=False)
         except Exception as e:
-            self.add_error(f"Failed to get column analysis: {e}", e)
+            self.add_error(
+                f"Failed to get column analysis: {e}",
+                e,
+                section="column_analysis",
+                code=QUERY_FAILED,
+            )
             return []
 
         # Keep the output shape stable across server versions.
@@ -620,16 +852,19 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
             # instead of execute_query filing it as a generic query failure.
             return self.execute_query(query, self._filter_params, raise_on_error=True)
         except Exception as e:
-            # information_schema.check_constraints doesn't exist before 8.0.16
-            if (
-                "check_constraints" in str(e).lower()
-                or "doesn't exist" in str(e).lower()
-            ):
+            # information_schema.check_constraints doesn't exist before 8.0.16.
+            # Any other error, such as a denied SELECT, is a failed query.
+            if _is_missing_table(e):
                 self.logger.info(
                     "CHECK constraints not available (requires MySQL 8.0.16+)"
                 )
                 return []
-            self.add_error(f"Failed to get check constraints: {e}", e)
+            self.add_error(
+                f"Failed to get check constraints: {e}",
+                e,
+                section="check_constraint_analysis",
+                code=QUERY_FAILED,
+            )
             return []
 
     def _get_db_object_counts(self) -> List[Dict[str, Any]]:
@@ -657,7 +892,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 GROUP BY t.table_schema
                 ORDER BY t.table_schema
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="db_object_counts"
+            )
         except Exception as e:
             self.add_error(f"Failed to get db object counts: {e}", e)
             return []
@@ -676,7 +913,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 GROUP BY table_schema, engine
                 ORDER BY table_schema, table_count DESC
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="db_storage_engines"
+            )
         except Exception as e:
             self.add_error(f"Failed to get db storage engines: {e}", e)
             return []
@@ -694,7 +933,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 GROUP BY s.table_schema, s.index_type
                 ORDER BY s.table_schema, index_count DESC
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="db_index_types"
+            )
         except Exception as e:
             self.add_error(f"Failed to get db index types: {e}", e)
             return []
@@ -712,7 +953,9 @@ class MySQLSchemaAnalyzer(DatabaseAnalyzer):
                 GROUP BY table_schema, data_type
                 ORDER BY table_schema, column_count DESC
             """
-            return self.execute_query(query, self._filter_params)
+            return self.execute_query(
+                query, self._filter_params, section="db_column_types"
+            )
         except Exception as e:
             self.add_error(f"Failed to get db column types: {e}", e)
             return []

@@ -497,3 +497,43 @@ class TestCitusWiring:
             with pytest.raises(CitusClusterError):
                 self.run(discovery, ["schema"])
         schema.assert_not_called()
+
+
+class TestCollectAnalyzerIssues:
+    def test_an_error_code_and_section_reach_the_gap(self):
+        """Catches the PostgreSQL collector dropping the code and section that
+        an analyzer recorded, which the MySQL collector keeps."""
+        from types import SimpleNamespace
+
+        discovery = PostgreSQLDiscovery({"host": "h", "database": "d"})
+        analyzer = SimpleNamespace(
+            errors=[
+                {
+                    "message": "Query execution failed: SELECT oprname ...",
+                    "exception": "permission denied for table pg_operator",
+                    "code": "query_failed",
+                    "section": "operator_analysis",
+                },
+                {"message": "Failed to get operator analysis"},
+            ],
+            warnings=[
+                {
+                    "message": "Could not read pg_stat_replication",
+                    "code": "query_failed",
+                    "section": "replication_status",
+                },
+                {"message": "Statistics are stale"},
+            ],
+        )
+
+        discovery._collect_analyzer_issues("schema", analyzer)
+
+        gaps = discovery.results["analysis_gaps"]
+        assert [(g.get("code"), g.get("section")) for g in gaps] == [
+            ("query_failed", "operator_analysis"),
+            (None, None),
+            ("query_failed", "replication_status"),
+            (None, None),
+        ]
+        assert "code" not in gaps[1] and "section" not in gaps[1]
+        assert "code" not in gaps[3] and "section" not in gaps[3]

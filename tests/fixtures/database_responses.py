@@ -680,3 +680,24 @@ POSTGRES_CONNECTIONS_RESPONSE = [
         "backend_start": "2024-01-01 11:00:00",
     },
 ]
+
+
+class MySQLFakeCursor(FakeCursor):
+    """A FakeCursor that returns rows as PyMySQL does: tuples and a description."""
+
+    description = None
+
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        self.description = [(name,) for name in self.rows[0]] if self.rows else None
+        self.rows = [tuple(row.values()) for row in self.rows]
+
+
+class MySQLFakeConnection(FakeConnection):
+    """FakeConnection for code that reads MySQL rows through cursor.description."""
+
+    def cursor(self, *args, **kwargs):
+        return MySQLFakeCursor(self)
+
+    def close(self):
+        self.closed += 1

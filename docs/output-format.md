@@ -25,7 +25,8 @@ The `<timestamp>` is the discovery start time, for example
       "security": { ... },
       "features": { ... },
       "citus": { ... }
-    }
+    },
+    "analysis_gaps": [ ... ]
   },
   "cloud_results": { ... },
   "summary": { ... }
@@ -34,6 +35,36 @@ The `<timestamp>` is the discovery start time, for example
 
 `analysis_results.citus` appears only when the database has the Citus
 extension. See [Citus tables](#citus-tables).
+
+### Analysis gaps
+
+`database_results.analysis_gaps` lists the parts of the analysis that the tool
+could not collect. An empty section in `analysis_results` can mean that the
+database has none of those objects, or that the query for the section failed.
+A gap tells the two apart. Not every failed query records a gap yet, so a
+section without a gap is not proof that the section is complete.
+
+| Field | Holds |
+| --- | --- |
+| `module` | The module that recorded the gap, such as `schema` |
+| `type` | The kind of gap, such as `analysis_error` or `analysis_warning` |
+| `description` | The gap, for a person to read |
+| `error_message` | The error from the database or from the tool |
+| `severity` | `low`, `medium` or `high` |
+| `code` | `query_failed` when a query failed |
+| `section` | The key in the module's results that the failed query was for, such as `trigger_analysis`. A nested key is a dotted path, such as `technologies_detected.foreign_keys` |
+
+Each gap has the first five fields. A PostgreSQL or CockroachDB gap also has
+`impact`. On MySQL, a gap for a failed query that reads a section of the
+results has `code` and `section`. Other gaps do not have them, and PostgreSQL
+and CockroachDB reports do not set them yet.
+
+One failed query can record more than one gap: one for the analyzer's error or
+warning, and one for each error that the analyzer put in its results. Each of
+these gaps has the same `code`, and its `section` is the section that it is
+for. Usually that is the same section. When `SHOW GLOBAL VARIABLES` fails, the
+`config` module records a gap for `all_variables` and a gap for
+`version_info`, because the version is read from the variables.
 
 ### Citus tables
 

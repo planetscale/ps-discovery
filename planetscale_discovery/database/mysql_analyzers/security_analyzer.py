@@ -7,7 +7,10 @@ policy, and the connected user's grants. Does not read password hashes.
 
 from typing import Dict, Any
 
-from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
+from planetscale_discovery.common.base_analyzer import (
+    QUERY_FAILED,
+    DatabaseAnalyzer,
+)
 
 
 class MySQLSecurityAnalyzer(DatabaseAnalyzer):
@@ -64,8 +67,16 @@ class MySQLSecurityAnalyzer(DatabaseAnalyzer):
             }
 
         except Exception as e:
-            self.add_warning(f"User summary unavailable: {e}")
-            return {"error": str(e), "note": "mysql.user may not be accessible"}
+            self.add_warning(
+                f"User summary unavailable: {e}",
+                section="user_summary",
+                code=QUERY_FAILED,
+            )
+            return {
+                "error": str(e),
+                "code": QUERY_FAILED,
+                "note": "mysql.user may not be accessible",
+            }
 
     def _get_auth_plugin_distribution(self) -> Dict[str, Any]:
         """Get distribution of authentication plugins in use."""
@@ -88,8 +99,12 @@ class MySQLSecurityAnalyzer(DatabaseAnalyzer):
             }
 
         except Exception as e:
-            self.add_warning(f"Auth plugin analysis unavailable: {e}")
-            return {"error": str(e)}
+            self.add_warning(
+                f"Auth plugin analysis unavailable: {e}",
+                section="auth_plugins",
+                code=QUERY_FAILED,
+            )
+            return {"error": str(e), "code": QUERY_FAILED}
 
     def _get_ssl_status(self) -> Dict[str, Any]:
         """Get SSL/TLS configuration status."""
@@ -139,8 +154,12 @@ class MySQLSecurityAnalyzer(DatabaseAnalyzer):
             }
 
         except Exception as e:
-            self.add_warning(f"SSL status unavailable: {e}")
-            return {"error": str(e)}
+            self.add_warning(
+                f"SSL status unavailable: {e}",
+                section="ssl_status",
+                code=QUERY_FAILED,
+            )
+            return {"error": str(e), "code": QUERY_FAILED}
 
     def _get_grant_summary(self) -> Dict[str, Any]:
         """Get aggregate grant distribution without exposing who has what."""
@@ -192,8 +211,12 @@ class MySQLSecurityAnalyzer(DatabaseAnalyzer):
             }
 
         except Exception as e:
-            self.add_warning(f"Grant summary unavailable: {e}")
-            return {"error": str(e)}
+            self.add_warning(
+                f"Grant summary unavailable: {e}",
+                section="grant_summary",
+                code=QUERY_FAILED,
+            )
+            return {"error": str(e), "code": QUERY_FAILED}
 
     def _get_password_policy(self) -> Dict[str, Any]:
         """Get password validation policy settings if available."""
@@ -222,7 +245,11 @@ class MySQLSecurityAnalyzer(DatabaseAnalyzer):
             }
 
         except Exception as e:
-            self.add_warning(f"Password policy unavailable: {e}")
+            self.add_warning(
+                f"Password policy unavailable: {e}",
+                section="password_policy",
+                code=QUERY_FAILED,
+            )
             return {"validation_enabled": False, "settings": {}}
 
     def _get_current_user_grants(self) -> Dict[str, Any]:
@@ -244,5 +271,9 @@ class MySQLSecurityAnalyzer(DatabaseAnalyzer):
             }
 
         except Exception as e:
-            self.add_warning(f"Current user grants unavailable: {e}")
-            return {"error": str(e)}
+            self.add_warning(
+                f"Current user grants unavailable: {e}",
+                section="current_user_grants",
+                code=QUERY_FAILED,
+            )
+            return {"error": str(e), "code": QUERY_FAILED}

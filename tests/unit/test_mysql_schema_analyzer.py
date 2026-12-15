@@ -7,6 +7,7 @@ import pytest
 from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
+from tests.fixtures.database_responses import FakeConnection, FakeCursor
 from planetscale_discovery.database.mysql_analyzers.schema_analyzer import (
     MySQLSchemaAnalyzer,
 )
@@ -291,7 +292,7 @@ class TestMySQLSchemaAnalyzer:
         ]
         queries = []
 
-        def fake_execute_query(query, params=None, raise_on_error=False):
+        def fake_execute_query(query, params=None, raise_on_error=False, section=None):
             queries.append(" ".join(query.split()))
             return routines if "information_schema.routines" in query else parameters
 
@@ -322,7 +323,7 @@ class TestMySQLSchemaAnalyzer:
     def test_unreadable_routine_parameters_are_none_not_empty(self, analyzer):
         """An empty list says the routine takes no arguments."""
 
-        def fake_execute_query(query, params=None, raise_on_error=False):
+        def fake_execute_query(query, params=None, raise_on_error=False, section=None):
             if "information_schema.parameters" in query:
                 raise Exception("access denied")
             return [self._routine("tax", "FUNCTION")]
@@ -565,6 +566,8 @@ class TestScopedInformationSchemaDetection:
     def _patch_other_collectors(self, analyzer, stack):
         for name in OTHER_COLLECTORS:
             stack.enter_context(patch.object(analyzer, name, return_value=[]))
+        # Its own warnings belong to TestIndexIOCounters, not to these tests.
+        stack.enter_context(patch.object(analyzer, "_attach_index_io_counters"))
 
     def test_empty_schema_does_not_trigger_iteration(self, analyzer):
         """5 of 6 schemas hold tables; the 6th is empty. Counts must not multiply."""
@@ -686,3 +689,622 @@ class TestScopedInformationSchemaDetection:
             merged = analyzer._analyze_per_database(["app", "billing"])
 
         assert merged["table_analysis"] == [row]
+
+
+class MySQLFakeCursor(FakeCursor):
+    """A FakeCursor that returns rows as PyMySQL does: tuples plus description."""
+
+    description = None
+
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        self.description = [(name,) for name in self.rows[0]] if self.rows else None
+        self.rows = [tuple(row.values()) for row in self.rows]
+
+
+class MySQLFakeConnection(FakeConnection):
+    def cursor(self, *args, **kwargs):
+        return MySQLFakeCursor(self)
+
+
+PS_STATE_ON = [
+    {
+        "enabled": 1,
+        "version": "8.0.46",
+        "version_comment": "MySQL Community Server - GPL",
+        "instrument": "YES",
+        "consumer": "YES",
+    }
+]
+
+# What vtgate answers for @@version_comment: its own build string.
+VTGATE_VERSION_COMMENT = (
+    "Version: 22.0.0 (Git revision 1a2b3c4 branch 'main') built on "
+    "Mon Nov 16 10:00:00 UTC 2026 by vitess@buildhost using go1.24.4 linux/amd64"
+)
+
+
+def select_list(sql):
+    """The SELECT list of a query with no subquery, one entry per column."""
+    columns = sql.split("SELECT", 1)[1].split("FROM", 1)[0]
+    return [" ".join(column.split()) for column in columns.split(",")]
+
+
+# The same index name in two tables, and the same table in two schemas, each
+# with its own counts, so a counter given to the wrong index shows.
+PS_INDEX_ROWS = [
+    {
+        "schema_name": "shop",
+        "table_name": "orders",
+        "index_name": "PRIMARY",
+        "count_fetch": 3,
+        "count_update": 1,
+        "count_delete": 2,
+    },
+    {
+        "schema_name": "shop",
+        "table_name": "orders",
+        "index_name": "cust_created",
+        "count_fetch": 30,
+        "count_update": 4,
+        "count_delete": 5,
+    },
+    {
+        "schema_name": "shop",
+        "table_name": "customers",
+        "index_name": "PRIMARY",
+        "count_fetch": 700,
+        "count_update": 70,
+        "count_delete": 7,
+    },
+    {
+        "schema_name": "archive",
+        "table_name": "orders",
+        "index_name": "PRIMARY",
+        "count_fetch": 9000,
+        "count_update": 900,
+        "count_delete": 90,
+    },
+]
+
+
+def ps_index_rows(sql, params):
+    """Answer as the server does: with a database configured, only its rows."""
+    if params:
+        return [dict(row) for row in PS_INDEX_ROWS if row["schema_name"] == params[0]]
+    return [dict(row) for row in PS_INDEX_ROWS]
+
+
+def index_row(schema, table, index):
+    return {
+        "schema_name": schema,
+        "table_name": table,
+        "index_name": index,
+        "columns": "id",
+        "cardinality": 3000,
+    }
+
+
+def _fields(state, names):
+    """The rows one settings query returns: the named fields of state, or
+    the exception the query raises."""
+    if isinstance(state, Exception):
+        return state
+    return [{name: row.get(name) for name in names} for row in state]
+
+
+def ps_analyzer(
+    state=PS_STATE_ON, rows=ps_index_rows, config=None, server=None, switch=None
+):
+    """state answers the performance_schema read. server and switch, when
+    given, answer the version read and the @@performance_schema read in its
+    place, as an exception or as rows."""
+    connection = MySQLFakeConnection(
+        [
+            (
+                "@@version_comment",
+                server or _fields(state, ("version", "version_comment")),
+            ),
+            ("@@performance_schema", switch or _fields(state, ("enabled",))),
+            ("setup_instruments", _fields(state, ("instrument", "consumer"))),
+            ("table_io_waits_summary_by_index_usage", rows),
+        ]
+    )
+    return MySQLSchemaAnalyzer(connection, config), connection
+
+
+def read_index_rows(connection):
+    """Whether the index summary was read."""
+    return any(
+        "table_io_waits_summary_by_index_usage" in sql for sql, _ in connection.executed
+    )
+
+
+class TestColumnStatistics:
+    """column_statistics: distinct values of each column that leads an index."""
+
+    def run(self, config=None):
+        connection = MySQLFakeConnection([("AS n_distinct", [])])
+        MySQLSchemaAnalyzer(connection, config)._get_column_statistics()
+        assert len(connection.executed) == 1
+        return connection.executed[0]
+
+    def test_reads_only_the_leading_key_part(self):
+        """Catches a later key part, the cardinality of a longer prefix, counted."""
+        sql, _ = self.run()
+        assert "s.seq_in_index = 1" in sql
+
+    def test_leaves_out_a_prefix_key_part(self):
+        """Catches KEY (note(5)), which counts distinct prefixes, reported."""
+        sql, _ = self.run()
+        assert "s.sub_part IS NULL" in sql
+
+    def test_leaves_out_a_functional_key_part(self):
+        """Catches a functional key part, which names no column, reported."""
+        sql, _ = self.run()
+        assert "s.column_name IS NOT NULL" in sql
+
+    def test_leaves_out_an_empty_or_unanalyzed_index(self):
+        """Catches a cardinality of 0, which would erase the planner's estimate."""
+        sql, _ = self.run()
+        assert "s.cardinality > 0" in sql
+
+    def test_takes_the_largest_estimate_per_column(self):
+        """Catches one row per index instead of one per column."""
+        sql, _ = self.run()
+        assert "MAX(s.cardinality) AS n_distinct" in sql
+        group_by = " ".join(sql.split("GROUP BY ")[1].split("ORDER BY")[0].split())
+        assert group_by == "s.table_schema, s.table_name, s.column_name"
+
+    def test_selects_the_names_the_report_uses(self):
+        """Catches a renamed column, which changes the report's keys.
+
+        The fixture answers with its own names, so only this assertion sees
+        a rename.
+        """
+        sql, _ = self.run()
+        assert select_list(sql) == [
+            "s.table_schema AS schema_name",
+            "s.table_name AS table_name",
+            "s.column_name AS column_name",
+            "MAX(s.cardinality) AS n_distinct",
+        ]
+
+    def test_limits_to_the_configured_database(self):
+        sql, params = self.run({"database": "shop"})
+        assert "s.table_schema = %s" in sql
+        assert params == ("shop",)
+
+    def test_leaves_out_system_databases(self):
+        sql, params = self.run()
+        assert "s.table_schema NOT IN (" in sql
+        assert "'performance_schema'" in sql
+        assert not params
+
+    def test_analyze_reports_column_statistics(self):
+        rows = [{"schema_name": "shop", "table_name": "orders", "column_name": "a"}]
+        analyzer = MySQLSchemaAnalyzer(MagicMock())
+        with ExitStack() as stack:
+            for name in OTHER_COLLECTORS:
+                stack.enter_context(patch.object(analyzer, name, return_value=[]))
+            stack.enter_context(
+                patch.object(analyzer, "_get_database_list", return_value=["shop"])
+            )
+            stack.enter_context(
+                patch.object(
+                    analyzer,
+                    "_get_table_analysis",
+                    return_value=[{"schema_name": "shop"}],
+                )
+            )
+            stack.enter_context(
+                patch.object(analyzer, "_get_column_statistics", return_value=rows)
+            )
+            stack.enter_context(patch.object(analyzer, "_attach_index_io_counters"))
+            result = analyzer.analyze()
+
+        assert result["column_statistics"] == rows
+
+    def test_per_database_path_reports_column_statistics(self):
+        analyzer = MySQLSchemaAnalyzer(MagicMock())
+        per_db = {
+            "app": [{"schema_name": "app", "column_name": "a", "n_distinct": 5}],
+            "billing": [
+                {"schema_name": "billing", "column_name": "b", "n_distinct": 9}
+            ],
+        }
+        current = []
+
+        def use(db):
+            current.append(db)
+            return per_db[db]
+
+        with ExitStack() as stack:
+            for name in OTHER_COLLECTORS:
+                stack.enter_context(patch.object(analyzer, name, return_value=[]))
+            stack.enter_context(
+                patch.object(analyzer, "_get_table_analysis", return_value=[])
+            )
+            # Each USE moves to the next database, as the real loop does.
+            stack.enter_context(
+                patch.object(
+                    analyzer,
+                    "_get_column_statistics",
+                    side_effect=lambda: use(["app", "billing"][len(current)]),
+                )
+            )
+            merged = analyzer._analyze_per_database(["app", "billing"])
+
+        assert merged["column_statistics"] == per_db["app"] + per_db["billing"]
+
+
+class TestIndexIOCounters:
+    """io_counters: each index's row operations from performance_schema."""
+
+    def test_each_index_gets_its_own_counters(self):
+        """Catches counters keyed without the schema, the table or the index."""
+        analyzer, _ = ps_analyzer()
+        indexes = [
+            index_row("shop", "orders", "PRIMARY"),
+            index_row("shop", "orders", "cust_created"),
+            index_row("shop", "customers", "PRIMARY"),
+            index_row("archive", "orders", "PRIMARY"),
+        ]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert [i["io_counters"] for i in indexes] == [
+            {"rows_fetched": 3, "rows_updated": 1, "rows_deleted": 2},
+            {"rows_fetched": 30, "rows_updated": 4, "rows_deleted": 5},
+            {"rows_fetched": 700, "rows_updated": 70, "rows_deleted": 7},
+            {"rows_fetched": 9000, "rows_updated": 900, "rows_deleted": 90},
+        ]
+
+    def test_index_without_a_row_gets_no_counters(self):
+        """Catches an index of a table not opened since the start shown as 0."""
+        analyzer, _ = ps_analyzer()
+        indexes = [index_row("shop", "untouched", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+
+    def test_reads_index_rows_of_user_tables_only(self):
+        analyzer, connection = ps_analyzer()
+        analyzer._attach_index_io_counters([])
+
+        sql, params = connection.executed[-1]
+        assert "table_io_waits_summary_by_index_usage" in sql
+        # The NULL row holds inserts and reads that used no index.
+        assert "index_name IS NOT NULL" in sql
+        assert "object_type = 'TABLE'" in sql
+        assert "object_schema NOT IN (" in sql
+        assert not params
+
+    def test_selects_the_names_the_counters_are_read_by(self):
+        """Catches a renamed column, which fails the schema module with KeyError.
+
+        The fixture answers with its own names, so only this assertion sees
+        a rename.
+        """
+        analyzer, connection = ps_analyzer()
+        analyzer._attach_index_io_counters([])
+
+        sql, _ = connection.executed[-1]
+        assert select_list(sql) == [
+            "object_schema AS schema_name",
+            "object_name AS table_name",
+            "index_name",
+            "count_fetch",
+            "count_update",
+            "count_delete",
+        ]
+
+    def test_names_each_setting_it_reads(self):
+        """Catches a renamed setting, which reads as off or as not vtgate."""
+        analyzer, connection = ps_analyzer()
+        analyzer._attach_index_io_counters([])
+
+        version, switch, setup = (
+            " ".join(sql.split()) for sql, _ in connection.executed[:3]
+        )
+        assert version == (
+            "SELECT @@version AS version, @@version_comment AS version_comment"
+        )
+        assert switch == "SELECT @@performance_schema AS enabled"
+        assert "WHERE name = 'wait/io/table/sql/handler') AS instrument" in setup
+        assert "WHERE name = 'global_instrumentation') AS consumer" in setup
+
+    def test_reads_the_version_before_performance_schema(self):
+        """Catches vtgate's version read in a query that names a
+        performance_schema table, which vtgate may send to a shard, or which
+        fails without the grant before vtgate is found."""
+        analyzer, connection = ps_analyzer()
+        analyzer._attach_index_io_counters([])
+
+        first = connection.executed[0][0]
+        assert "@@version_comment" in first
+        assert "performance_schema" not in first
+
+    def test_limits_to_the_configured_database(self):
+        analyzer, connection = ps_analyzer(config={"database": "shop"})
+        indexes = [
+            index_row("shop", "orders", "PRIMARY"),
+            index_row("archive", "orders", "PRIMARY"),
+        ]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        sql, params = connection.executed[-1]
+        assert "object_schema = %s" in sql
+        assert params == ("shop",)
+        assert indexes[0]["io_counters"]["rows_fetched"] == 3
+        assert "io_counters" not in indexes[1]
+
+    def test_performance_schema_off_gives_a_warning_and_no_counters(self):
+        """Catches the empty summary of a disabled performance_schema read as data."""
+        analyzer, connection = ps_analyzer(
+            state=[
+                {**PS_STATE_ON[0], "enabled": 0, "instrument": None, "consumer": None}
+            ]
+        )
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert not read_index_rows(connection)
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because performance_schema "
+            "is off. Turning it on needs a server restart"
+        ]
+
+    def test_instrument_off_gives_a_warning_and_no_counters(self):
+        """Catches counts frozen by a disabled instrument reported as current."""
+        analyzer, connection = ps_analyzer(
+            state=[{**PS_STATE_ON[0], "instrument": "NO"}]
+        )
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert not read_index_rows(connection)
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because the instrument "
+            "wait/io/table/sql/handler in performance_schema is off"
+        ]
+
+    def test_consumer_off_gives_a_warning_and_no_counters(self):
+        """Catches counts frozen by a disabled consumer reported as current."""
+        analyzer, connection = ps_analyzer(state=[{**PS_STATE_ON[0], "consumer": "NO"}])
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert not read_index_rows(connection)
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because the consumer "
+            "global_instrumentation in performance_schema is off"
+        ]
+
+    @pytest.mark.parametrize(
+        "setting, name",
+        [
+            ("instrument", "the instrument wait/io/table/sql/handler"),
+            ("consumer", "the consumer global_instrumentation"),
+        ],
+    )
+    def test_a_setting_with_no_row_counts_as_off(self, setting, name):
+        """Catches only NO read as off: with no row, nothing is counted."""
+        state = {**PS_STATE_ON[0], setting: None}
+        analyzer, connection = ps_analyzer(state=[state])
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert not read_index_rows(connection)
+        assert [w["message"] for w in analyzer.warnings] == [
+            f"Index io_counters were not collected, because {name} in "
+            "performance_schema is off"
+        ]
+
+    def test_unreadable_state_records_an_error_and_a_warning(self):
+        """Catches io_counters missing from the report with no reason given."""
+        analyzer, connection = ps_analyzer(
+            state=Exception("SELECT command denied to user"),
+            server=PS_STATE_ON,
+            switch=[{"enabled": 1}],
+        )
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert not read_index_rows(connection)
+        assert "SELECT command denied" in analyzer.errors[0]["exception"]
+        # Not a disabled performance_schema: the warning says it was not read.
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because the "
+            "performance_schema settings could not be read. The role needs "
+            "SELECT on performance_schema"
+        ]
+
+    @pytest.mark.parametrize(
+        "version, version_comment",
+        [
+            # An operator set a version without the suffix.
+            ("8.0.40", VTGATE_VERSION_COMMENT),
+            # A build whose version comment is not the Vitess build string.
+            ("8.0.40-Vitess", ""),
+        ],
+        ids=["build string", "version suffix"],
+    )
+    def test_vtgate_gives_a_warning_and_no_counters(self, version, version_comment):
+        """Catches one shard's counts, read through vtgate, reported as current."""
+        state = {
+            **PS_STATE_ON[0],
+            "version": version,
+            "version_comment": version_comment,
+        }
+        analyzer, connection = ps_analyzer(state=[state])
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert len(connection.executed) == 1
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because the server is "
+            "Vitess's vtgate, which reads performance_schema on one shard only"
+        ]
+
+    def test_vtgate_is_found_without_the_performance_schema_grant(self):
+        """Catches vtgate reported as a missing grant: the version is read
+        before any performance_schema table."""
+        analyzer, connection = ps_analyzer(
+            state=Exception("SELECT command denied to user"),
+            server=[{"version": "8.0.40-Vitess", "version_comment": ""}],
+        )
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because the server is "
+            "Vitess's vtgate, which reads performance_schema on one shard only"
+        ]
+
+    def test_performance_schema_off_is_found_without_the_grant(self):
+        """Catches performance_schema = OFF reported as a missing grant:
+        @@performance_schema needs no grant, so it is read on its own."""
+        analyzer, connection = ps_analyzer(
+            state=Exception("SELECT command denied to user"),
+            server=PS_STATE_ON,
+            switch=[{"enabled": 0}],
+        )
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because performance_schema "
+            "is off. Turning it on needs a server restart"
+        ]
+
+    def test_unreadable_version_gives_a_warning_and_no_counters(self):
+        """Catches a failed version read taken as not vtgate, which reads
+        one shard's counts on vtgate."""
+        analyzer, connection = ps_analyzer(server=Exception("Lost connection"))
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert len(connection.executed) == 1
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because the server's "
+            "version could not be read"
+        ]
+
+    def test_unreadable_switch_gives_a_warning_and_no_counters(self):
+        """Catches a failed @@performance_schema read taken as on."""
+        analyzer, connection = ps_analyzer(switch=Exception("Lost connection"))
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert "io_counters" not in indexes[0]
+        assert not read_index_rows(connection)
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because "
+            "@@performance_schema could not be read"
+        ]
+
+    @pytest.mark.parametrize(
+        "version, version_comment",
+        [
+            ("8.4.13", "MySQL Community Server - GPL"),
+            ("8.0.36-28", "Percona Server (GPL), Release 28, Revision 47601f19"),
+            ("8.0.39", "Source distribution"),
+        ],
+        ids=["mysql", "percona", "source build"],
+    )
+    def test_a_mysql_server_is_not_taken_for_vtgate(self, version, version_comment):
+        """Catches a MySQL build string, such as Percona's Revision, read as vtgate."""
+        state = {
+            **PS_STATE_ON[0],
+            "version": version,
+            "version_comment": version_comment,
+        }
+        analyzer, _ = ps_analyzer(state=[state])
+        indexes = [index_row("shop", "orders", "PRIMARY")]
+
+        analyzer._attach_index_io_counters(indexes)
+
+        assert indexes[0]["io_counters"]["rows_fetched"] == 3
+        assert analyzer.warnings == []
+
+    def test_analyze_attaches_counters_to_index_analysis(self):
+        analyzer, _ = ps_analyzer()
+        with ExitStack() as stack:
+            for name in OTHER_COLLECTORS:
+                if name != "_get_index_analysis":
+                    stack.enter_context(patch.object(analyzer, name, return_value=[]))
+            stack.enter_context(
+                patch.object(analyzer, "_get_database_list", return_value=["shop"])
+            )
+            stack.enter_context(
+                patch.object(
+                    analyzer,
+                    "_get_table_analysis",
+                    return_value=[{"schema_name": "shop"}],
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    analyzer,
+                    "_get_index_analysis",
+                    return_value=[index_row("shop", "orders", "cust_created")],
+                )
+            )
+            result = analyzer.analyze()
+
+        assert result["index_analysis"][0]["io_counters"] == {
+            "rows_fetched": 30,
+            "rows_updated": 4,
+            "rows_deleted": 5,
+        }
+
+    def test_per_database_path_collects_no_counters_and_warns(self):
+        """Catches a proxy's performance_schema read as the counts of every server."""
+        analyzer, connection = ps_analyzer()
+        with ExitStack() as stack:
+            for name in OTHER_COLLECTORS:
+                if name != "_get_index_analysis":
+                    stack.enter_context(patch.object(analyzer, name, return_value=[]))
+            stack.enter_context(
+                patch.object(analyzer, "_get_table_analysis", return_value=[])
+            )
+            stack.enter_context(
+                patch.object(
+                    analyzer,
+                    "_get_index_analysis",
+                    return_value=[index_row("shop", "orders", "cust_created")],
+                )
+            )
+            merged = analyzer._analyze_per_database(["shop"])
+
+        assert "io_counters" not in merged["index_analysis"][0]
+        assert not any(
+            "@@performance_schema" in sql or "table_io_waits" in sql
+            for sql in connection.statements()
+        )
+        assert [w["message"] for w in analyzer.warnings] == [
+            "Index io_counters were not collected, because information_schema "
+            "is scoped to one database, as it is through a proxy such as Vitess"
+        ]

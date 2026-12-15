@@ -89,7 +89,7 @@ Rules for the files you send:
 - **Do not make your own files.** Do not add a summary, a README, notes, or
   data that you collected with other tools or provider APIs. The report is the
   complete result.
-- **Do not fill a gap yourself.** The report lists each section that the tool
+- **Do not fill a gap yourself.** The report lists the sections that the tool
   could not collect, for example under `database_results.analysis_gaps`. Leave
   the gap in the report. Tell the
   PlanetScale point of contact about the gap, or fix the cause and run the tool
@@ -117,19 +117,29 @@ PlanetScale, and Snowflake.
 
 Designing a sharding scheme for [PlanetScale Neki](https://neki.dev) needs the
 query workload, not only the schema. This flow records `pg_stat_statements` over
-a few days and writes the files a sharding planner reads.
+a few days and writes the files a sharding planner reads. On MySQL, it records
+the `performance_schema` statement digests instead.
 
 Run it only when a PlanetScale engineer asks for it. It does not run during a
 normal discovery, and it never writes into `./discovery_output/`.
-
-Workload capture is for PostgreSQL only. It stops with an error when the
-config file sets `engine: mysql`.
 
 Turn it on in `config.yaml` first. Without this setting, every `workload`
 command stops with exit code 1.
 
 ```yaml
 database:
+  workload:
+    enabled: true
+```
+
+On MySQL (`engine: mysql`), the block goes under `mysql:` instead, and
+`capture_log` reads the slow log there, from a file or from `mysql.slow_log`.
+`distributions` reads the histograms of the declared columns. See the MySQL
+section of
+[docs/workload_capture.md](docs/workload_capture.md#mysql).
+
+```yaml
+mysql:
   workload:
     enabled: true
 ```
@@ -197,8 +207,8 @@ Where the tool reports a statement, it replaces every literal value with a
 placeholder and removes comments. It records the shape of a query, not the data
 in it.
 
-A workload capture records values from the customer's data in two files. The
-bundle README names each one:
+A workload capture records values from the customer's data in these files.
+The bundle README names each one:
 
 - `distributions.json` holds the most common values of each column declared
   under `database.workload.distributions`, from PostgreSQL's statistics. A
@@ -206,7 +216,12 @@ bundle README names each one:
   the migration engineer names. The values are verbatim unless
   `hash_values: true`.
 - `burst.csv`, written only with `capture_log` on, holds statement text with
-  its literal values.
+  its literal values: from the query log on PostgreSQL, and from the slow log
+  on MySQL.
+- `histograms.tsv`, on MySQL, holds the histogram of each column declared
+  under `mysql.workload.distributions`, with its values, from MySQL's
+  statistics. It is MySQL's counterpart of `distributions.json`. The values
+  are verbatim: the planner hashes them when it reads them.
 
 No other file in the bundle holds a value.
 

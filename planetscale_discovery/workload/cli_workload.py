@@ -49,6 +49,9 @@ EXIT_CAPABILITY = 5
 
 WORKLOAD_COMMANDS = ("init", "collect", "finalize", "status")
 
+ENGINE_POSTGRES = "postgres"
+ENGINE_MYSQL = "mysql"
+
 SOURCE_LIVE = "log_fdw"
 # Packaging is sniffed from the file; this only selects the pgAudit parser.
 TYPE_PGAUDIT = "pgaudit"
@@ -246,24 +249,25 @@ def handle_workload(args, config, logger) -> int:
         return _status(args, logger)
 
     # The workload flags carry no --engine, but a config file or a flag given
-    # before the subcommand still can. Capture reads pg_stat_statements and the
-    # PostgreSQL catalogs, so say so rather than run a PostgreSQL capture
-    # against a request for MySQL.
-    if str(getattr(config, "engine", "postgres")).lower() == "mysql":
-        logger.error(
-            "workload capture supports PostgreSQL only, and the engine is set "
-            "to mysql. Remove 'engine: mysql' from the config file, or use a "
-            "config file for the PostgreSQL database you want to capture."
-        )
-        return EXIT_USAGE
-
+    # before the subcommand still can. MySQL reads performance_schema, so it
+    # has its own probe, snapshot, merge and bundle.
+    engine = _engine(config)
     workload = _workload_config(config)
     if not workload.enabled:
         logger.error(
-            "workload capture is disabled. Set database.workload.enabled: "
-            "true in the config file to run this command."
+            f"workload capture is disabled. Set {engine_section(engine)}."
+            "workload.enabled: true in the config file to run this command."
         )
         return EXIT_USAGE
+
+    if engine == ENGINE_MYSQL:
+        from planetscale_discovery.workload.mysql import cli as mysql_cli
+
+        mismatch = _session_engine_mismatch(args, engine)
+        if mismatch:
+            logger.error(mismatch)
+            return EXIT_USAGE
+        return mysql_cli.handle(command, args, config, workload, logger)
 
     # Discovery validation runs after this command has already exited, so a
     # bad source or type has to be rejected here or collect treats it as a file.
@@ -271,6 +275,11 @@ def handle_workload(args, config, logger) -> int:
     if log_errors:
         for error in log_errors:
             logger.error(error)
+        return EXIT_USAGE
+
+    mismatch = _session_engine_mismatch(args, engine)
+    if mismatch:
+        logger.error(mismatch)
         return EXIT_USAGE
 
     if command == "init":
@@ -283,12 +292,48 @@ def handle_workload(args, config, logger) -> int:
     return EXIT_USAGE
 
 
+def _engine(config) -> str:
+    if str(getattr(config, "engine", ENGINE_POSTGRES)).lower() == ENGINE_MYSQL:
+        return ENGINE_MYSQL
+    return ENGINE_POSTGRES
+
+
+def engine_section(engine: str) -> str:
+    """The config section that holds the engine's workload block."""
+    return "mysql" if engine == ENGINE_MYSQL else "database"
+
+
 def _workload_config(config) -> WorkloadConfig:
     """The workload block, or its defaults for a config that predates it."""
+    section = engine_section(_engine(config))
     # Type-checked, or a stub config answers getattr for every field.
-    candidate = getattr(getattr(config, "database", None), "workload", None)
+    candidate = getattr(getattr(config, section, None), "workload", None)
     workload = candidate if isinstance(candidate, WorkloadConfig) else WorkloadConfig()
     return workload
+
+
+def _session_engine_mismatch(args, engine: str) -> Optional[str]:
+    """Why a collect or finalize must not add to this session, or None.
+
+    A MySQL session stores engine: mysql with its schema. A PostgreSQL session
+    stores no engine, because it predates MySQL capture.
+    """
+    if getattr(args, "workload_command", None) not in ("collect", "finalize"):
+        return None
+    session = getattr(args, "session", None)
+    store = WorkloadStore(session) if session else None
+    if store is None or not store.schema_path.exists():
+        return None
+    try:
+        stored = store.read_schema().get("engine") or ENGINE_POSTGRES
+    except Exception:
+        return None
+    if stored == engine:
+        return None
+    return (
+        f"the session at {session} holds a {stored} capture, and the config is "
+        f"for {engine}. Use the config file that the session was started with."
+    )
 
 
 def _connect(config, logger):
@@ -1326,6 +1371,11 @@ def _print_cron_hint(session: str, workload: WorkloadConfig) -> None:
             f"Each 'collect' watches the query log for "
             f"{workload.capture_log_seconds}s, then takes one snapshot. To collect "
             "hourly, add"
+        )
+    elif workload.capture_log and workload.capture_log_source == "table":
+        print(
+            "Each 'collect' takes one snapshot, then reads mysql.slow_log for the "
+            f"{workload.capture_log_seconds}s before it. To collect hourly, add"
         )
     elif workload.capture_log:
         print(

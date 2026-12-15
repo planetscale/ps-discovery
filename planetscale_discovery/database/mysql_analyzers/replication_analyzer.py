@@ -5,7 +5,10 @@ Collects replica status, binary log info, and binlog configuration.
 
 from typing import Dict, Any, List
 
-from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
+from planetscale_discovery.common.base_analyzer import (
+    QUERY_FAILED,
+    DatabaseAnalyzer,
+)
 
 
 class MySQLReplicationAnalyzer(DatabaseAnalyzer):
@@ -49,7 +52,9 @@ class MySQLReplicationAnalyzer(DatabaseAnalyzer):
         if failures:
             self.add_error(
                 "Failed to get replica status, no supported syntax could be run "
-                f"({'; '.join(failures)})"
+                f"({'; '.join(failures)})",
+                section="replica_status",
+                code=QUERY_FAILED,
             )
         return {}
 
@@ -84,7 +89,9 @@ class MySQLReplicationAnalyzer(DatabaseAnalyzer):
         if failures:
             self.add_error(
                 "Failed to get binary logs, no supported syntax could be run "
-                f"({'; '.join(failures)})"
+                f"({'; '.join(failures)})",
+                section="binary_logs",
+                code=QUERY_FAILED,
             )
         return []
 
@@ -114,7 +121,9 @@ class MySQLReplicationAnalyzer(DatabaseAnalyzer):
         if failures:
             self.add_error(
                 "Failed to get binary log status, no supported syntax could be run "
-                f"({'; '.join(failures)})"
+                f"({'; '.join(failures)})",
+                section="binary_log_status",
+                code=QUERY_FAILED,
             )
         return {}
 
@@ -161,7 +170,9 @@ class MySQLReplicationAnalyzer(DatabaseAnalyzer):
         if not retention:
             self.add_error(
                 "Failed to get binlog retention, no retention variable could be "
-                f"read ({'; '.join(failures)})"
+                f"read ({'; '.join(failures)})",
+                section="binlog_retention",
+                code=QUERY_FAILED,
             )
             return {}
 

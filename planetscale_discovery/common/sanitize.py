@@ -1,13 +1,17 @@
-"""Replace literal values in SQL statement text with PostgreSQL placeholders.
+"""Keep values that can hold a secret out of a report.
 
-``pg_stat_activity.query`` is never normalized by PostgreSQL, so it holds the
-literal values of the running statement. ``pg_stat_statements`` is usually
-normalized but not always: utility statements are stored verbatim. Both go
-through here.
+``redact_sql()`` replaces literal values in SQL statement text with PostgreSQL
+placeholders. ``pg_stat_activity.query`` is never normalized by PostgreSQL, so
+it holds the literal values of the running statement. ``pg_stat_statements`` is
+usually normalized but not always: utility statements are stored verbatim. Both
+go through here.
+
+``mask_secret_settings()`` masks the value of a ``pg_settings`` row whose name
+suggests a secret, such as a standby's ``primary_conninfo``.
 """
 
 import re
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sqlparse import lexer
 from sqlparse import tokens as T
@@ -38,6 +42,11 @@ LITERAL_TOKENS = frozenset(
 # String.Symbol is a quoted *identifier*; redacting it breaks "public"."orders".
 IDENTIFIER_TOKENS = frozenset({T.Literal.String.Symbol})
 
+# MySQL writes this comment into a statement digest when it collapses the rows
+# of a multi-row INSERT. It holds no value, and without it a multi-row INSERT
+# reads the same as a single-row one, so it is the one comment that is kept.
+MYSQL_DIGEST_ROWS_MARKER = "/* , ... */"
+
 
 def redact_sql(sql: Optional[str]) -> Optional[str]:
     """Return the statement's shape, literals replaced by $N placeholders."""
@@ -61,7 +70,9 @@ def redact_sql(sql: Optional[str]) -> Optional[str]:
             if number and previous_number:
                 continue
             previous_number = number
-            if ttype in T.Comment:
+            if ttype in T.Comment and value == MYSQL_DIGEST_ROWS_MARKER:
+                pieces.append(f" {value} ")
+            elif ttype in T.Comment:
                 pieces.append(" ")
             elif ttype in LITERAL_TOKENS or number:
                 pieces.append(f"${next_number}")
@@ -174,3 +185,41 @@ def _leading_keyword(sql: str) -> str:
 def _highest_placeholder(text: str) -> int:
     numbers = [int(m) for m in _EXISTING_PLACEHOLDER.findall(text)]
     return max(numbers) if numbers else 0
+
+
+# A setting whose name holds one of these words can hold a credential. On
+# PostgreSQL 12 and later, a standby's primary_conninfo can hold password=...,
+# and ssl_passphrase_command can hold the passphrase itself.
+# sql_discovery/planetscale_discovery.sql applies the same words.
+SECRET_SETTING_NAME = re.compile(
+    r"password|passphrase|secret|key|token|conninfo", re.IGNORECASE
+)
+
+MASKED_SETTING = "[masked]"
+
+# The pg_settings columns that hold a value of the setting. reset_val holds
+# the value even where setting does not, for example archive_command while
+# archive_mode is off.
+_SETTING_VALUE_COLUMNS = ("setting", "boot_val", "reset_val")
+
+
+def mask_secret_settings(rows: Iterable[Any]) -> List[Dict[str, Any]]:
+    """Return pg_settings rows with the value of each secret setting masked.
+
+    A setting is secret when its name matches SECRET_SETTING_NAME and its
+    vartype is string. A bool, integer, real or enum setting holds a number or
+    a word from a fixed list, so it cannot hold a credential, and
+    password_encryption stays readable. A row without a vartype is masked by
+    its name alone. An empty value stays empty, so a reader can still tell a
+    setting that is set from one that is not.
+    """
+    masked = []
+    for row in rows:
+        row = dict(row)
+        name = str(row.get("name") or "")
+        if row.get("vartype") in (None, "string") and SECRET_SETTING_NAME.search(name):
+            for column in _SETTING_VALUE_COLUMNS:
+                if row.get(column):
+                    row[column] = MASKED_SETTING
+        masked.append(row)
+    return masked

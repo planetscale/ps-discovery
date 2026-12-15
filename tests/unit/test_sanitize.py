@@ -4,6 +4,7 @@ import pytest
 
 from planetscale_discovery.common.sanitize import (
     FALLBACK_PLACEHOLDER,
+    mask_secret_settings,
     redact_sql,
     statement_kind,
 )
@@ -217,3 +218,122 @@ class TestStatementKind:
     def test_statement_over_the_sqlparse_token_limit(self):
         rows = ", ".join(f"(${i})" for i in range(1, 6000))
         assert statement_kind(f"INSERT INTO t (a) VALUES {rows}") == "INSERT"
+
+
+class TestMySQLDigestRowsMarker:
+    """MySQL marks a multi-row INSERT in a digest with a comment."""
+
+    def test_the_marker_is_kept(self):
+        """Catches a multi-row INSERT read as a single-row one."""
+        assert (
+            redact_sql("INSERT INTO `t` VALUES (...) /* , ... */")
+            == "INSERT INTO `t` VALUES (...) /* , ... */"
+        )
+
+    def test_any_other_comment_is_still_dropped(self):
+        assert redact_sql("SELECT a /* user=bob */ FROM t") == "SELECT a FROM t"
+
+    def test_a_comment_like_the_marker_with_a_value_is_dropped(self):
+        assert redact_sql("SELECT a /* , 'x' */ FROM t") == "SELECT a FROM t"
+
+
+class TestMaskSecretSettings:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "primary_conninfo",
+            "ssl_passphrase_command",
+            "ssl_key_file",
+            "krb_server_keyfile",
+            "myext.admin_password",
+            "myext.client_secret",
+            "myext.api_token",
+            "MyExt.API_Token",
+        ],
+    )
+    def test_a_string_setting_named_for_a_secret_is_masked(self, name):
+        """Catches a word dropped from the names that are masked, or a name
+        matched only in lower case."""
+        row = {"name": name, "vartype": "string", "setting": "s3cret"}
+
+        assert mask_secret_settings([row]) == [
+            {"name": name, "vartype": "string", "setting": "[masked]"}
+        ]
+
+    def test_every_value_column_is_masked_and_an_empty_one_stays_empty(self):
+        """Catches boot_val or reset_val printing the secret, or an empty
+        value shown as masked, which would read as a setting that is set."""
+        row = {
+            "name": "ssl_passphrase_command",
+            "vartype": "string",
+            "setting": "echo pass-s3cret",
+            "boot_val": "",
+            "reset_val": "echo pass-s3cret",
+            "source": "command line",
+        }
+        file_row = {
+            "name": "ssl_key_file",
+            "vartype": "string",
+            "setting": "server.key",
+            "boot_val": "server.key",
+            "reset_val": "server.key",
+            "source": "default",
+        }
+
+        assert mask_secret_settings([row, file_row]) == [
+            {
+                "name": "ssl_passphrase_command",
+                "vartype": "string",
+                "setting": "[masked]",
+                "boot_val": "",
+                "reset_val": "[masked]",
+                "source": "command line",
+            },
+            {
+                "name": "ssl_key_file",
+                "vartype": "string",
+                "setting": "[masked]",
+                "boot_val": "[masked]",
+                "reset_val": "[masked]",
+                "source": "default",
+            },
+        ]
+
+    @pytest.mark.parametrize(
+        "name,vartype,setting",
+        [
+            ("password_encryption", "enum", "scram-sha-256"),
+            ("ssl_passphrase_command_supports_reload", "bool", "off"),
+            ("max_index_keys", "integer", "32"),
+            ("myext.token_ratio", "real", "0.5"),
+        ],
+    )
+    def test_a_setting_that_is_not_a_string_stays_readable(
+        self, name, vartype, setting
+    ):
+        """Catches the type check dropped, which hides password_encryption."""
+        row = {"name": name, "vartype": vartype, "setting": setting}
+
+        assert mask_secret_settings([row]) == [
+            {"name": name, "vartype": vartype, "setting": setting}
+        ]
+
+    def test_a_string_setting_with_another_name_stays_readable(self):
+        """Catches a name pattern that masks every string setting."""
+        row = {"name": "archive_command", "vartype": "string", "setting": "wal-g"}
+
+        assert mask_secret_settings([row]) == [
+            {"name": "archive_command", "vartype": "string", "setting": "wal-g"}
+        ]
+
+    def test_a_row_without_a_vartype_is_masked_by_its_name(self):
+        """Catches a query that leaves out vartype printing the secret."""
+        rows = [
+            {"name": "primary_conninfo", "setting": "password=s3cret"},
+            {"name": "max_connections", "setting": "100"},
+        ]
+
+        assert mask_secret_settings(rows) == [
+            {"name": "primary_conninfo", "setting": "[masked]"},
+            {"name": "max_connections", "setting": "100"},
+        ]

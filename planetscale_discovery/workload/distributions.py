@@ -28,6 +28,13 @@ def resolve_targets(
         and (not target_schemas or t["schema_name"] in target_schemas)
         for c in t.get("columns") or []
     ]
+    return resolve_inventory(inventory, by_column, explicit)
+
+
+def resolve_inventory(
+    inventory: Sequence[Hit], by_column: Sequence[str], explicit: Sequence[Any]
+) -> Tuple[List[Dict[str, str]], List[str]]:
+    """Resolve the declaration against (schema, table, column, type) rows."""
     targets: Dict[Tuple[str, str, str], Dict[str, str]] = {}
     notes: List[str] = []
 

@@ -1,14 +1,24 @@
 """Persist workload snapshots as timestamped files."""
 
 import gzip
+import io
 import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+import time
+import uuid
+from typing import Any, Dict, Iterator, List, Optional
 
 SNAPSHOT_GLOB = "snapshot-*.json.gz"
 BURST_GLOB = "burst-*.json.gz"
+# A burst's statements, beside it, when they were spooled rather than inline.
+STATEMENTS_GLOB = "burst-*.statements.jsonl.gz"
+STATEMENTS_SUFFIX = ".statements.jsonl.gz"
+# A spool not yet kept. One that no write touched for this long was left by a
+# collect that was killed, because a live spool is written as it reads.
+SPOOL_GLOB = ".spool-*.jsonl.gz.tmp"
+SPOOL_STALE_SECONDS = 3600
 SCHEMA_COPY_GLOB = "schema-*.json.gz"
 SCHEMA_FILE = "schema.json"
 DISTRIBUTIONS_FILE = "distributions.json"
@@ -154,8 +164,35 @@ class WorkloadStore:
                 )
         return sorted(snapshots, key=lambda s: str(s.get("captured_at_server") or ""))
 
-    def append_burst(self, burst: Dict[str, Any]) -> Path:
-        """Write one burst artifact. Never modifies an existing file."""
+    def spool(self) -> "StatementSpool":
+        """A file to write a burst's statements to as they are read, so that no
+        window is held in memory. append_burst() keeps it beside the burst."""
+        self.bursts_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.bursts_dir, 0o700)
+        stale = time.time() - SPOOL_STALE_SECONDS
+        for path in self.spool_paths():
+            try:
+                if path.stat().st_mtime < stale:
+                    path.unlink()
+            except FileNotFoundError:  # another collect removed it
+                pass
+        return StatementSpool(self.bursts_dir)
+
+    def spool_paths(self) -> List[Path]:
+        """Spools not yet kept: a running collect's, or a killed one's."""
+        if not self.bursts_dir.is_dir():
+            return []
+        return sorted(self.bursts_dir.glob(SPOOL_GLOB))
+
+    def append_burst(
+        self, burst: Dict[str, Any], spool: Optional["StatementSpool"] = None
+    ) -> Path:
+        """Write one burst artifact. Never modifies an existing file.
+
+        With a spool, the statements stay in their own file beside the burst,
+        and the burst names it. The burst is written last, so a reader never
+        finds a burst whose statements are missing.
+        """
         if not burst.get("window_start") or not burst.get("window_end"):
             raise ValueError("a burst must carry window_start and window_end")
         self.bursts_dir.mkdir(parents=True, exist_ok=True)
@@ -166,8 +203,35 @@ class WorkloadStore:
         while path.exists():
             path = self.bursts_dir / f"burst-{stamp}-{suffix}.json.gz"
             suffix += 1
+        if spool is not None:
+            statements = path.with_name(
+                path.name[: -len(".json.gz")] + STATEMENTS_SUFFIX
+            )
+            spool.keep(statements)
+            burst = {
+                **burst,
+                "statements_file": statements.name,
+                "statement_count": spool.count,
+            }
         _atomic_write(path, gzip.compress(json.dumps(burst, default=str).encode()))
         return path
+
+    def read_statements(self, burst: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+        """A burst's statements, one at a time, from its file or from the burst
+        itself."""
+        if "statements_file" not in burst:
+            yield from burst.get("statements") or []
+            return
+        with gzip.open(
+            self.bursts_dir / burst["statements_file"], "rt", encoding="utf-8"
+        ) as handle:
+            for line in handle:
+                yield json.loads(line)
+
+    def statement_paths(self) -> List[Path]:
+        if not self.bursts_dir.is_dir():
+            return []
+        return sorted(self.bursts_dir.glob(STATEMENTS_GLOB))
 
     def burst_paths(self) -> List[Path]:
         if not self.bursts_dir.is_dir():
@@ -203,6 +267,8 @@ class WorkloadStore:
             for path in (
                 *self.snapshot_paths(),
                 *self.burst_paths(),
+                *self.statement_paths(),
+                *self.spool_paths(),
                 *self.schema_copy_paths(),
             )
         )
@@ -225,6 +291,45 @@ class WorkloadStore:
             "total_bytes": self.total_bytes(),
             "ready_to_finalize": len(usable) >= 2,
         }
+
+
+class StatementSpool:
+    """Statements written one per line to a gzipped file as they are read.
+
+    The file is hidden until keep() gives it its name, and discard() removes
+    it, so an unfinished spool is never read as a burst's statements.
+    """
+
+    def __init__(self, directory: Path):
+        self.path = directory / f".spool-{uuid.uuid4().hex}.jsonl.gz.tmp"
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        self._raw = os.fdopen(fd, "wb")
+        self._text = io.TextIOWrapper(
+            gzip.GzipFile(fileobj=self._raw, mode="wb"), encoding="utf-8"
+        )
+        self.count = 0
+
+    def write(self, statement: Dict[str, Any]) -> None:
+        self._text.write(json.dumps(statement, default=str) + "\n")
+        self.count += 1
+
+    def _close(self) -> None:
+        if self._raw.closed:
+            return
+        # Closing the text and gzip layers leaves the file open, as gzip does
+        # with a file object it was given.
+        self._text.close()
+        self._raw.flush()
+        os.fsync(self._raw.fileno())
+        self._raw.close()
+
+    def keep(self, path: Path) -> None:
+        self._close()
+        os.replace(self.path, path)
+
+    def discard(self) -> None:
+        self._close()
+        self.path.unlink(missing_ok=True)
 
 
 def _atomic_write(path: Path, data: bytes) -> None:

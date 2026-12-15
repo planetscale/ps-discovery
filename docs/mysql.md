@@ -188,6 +188,8 @@ For PlanetScale and most cloud-hosted MySQL instances, use `required` or higher.
 - Table metadata: row counts, data size, index size, storage engine, collation, row format
 - Column details: data types, nullability, defaults, auto-increment, generated columns
 - Indexes: type (BTREE, HASH, FULLTEXT, SPATIAL), uniqueness, cardinality, prefix lengths
+- Index row operations (`io_counters` on each index): the rows fetched, updated and deleted through the index, from `performance_schema`. The counts start when the server starts, or when someone truncates `table_io_waits_summary_by_index_usage`. MySQL counts no index scans, so a range read that returns 30 rows counts 30 fetches. An index of a table that no statement opened since the start has no `io_counters`. No index has them when `performance_schema`, the instrument `wait/io/table/sql/handler` or the consumer `global_instrumentation` is off, when the role cannot read those settings, or when the server is Vitess. Through Vitess's vtgate, a `performance_schema` read goes to one shard, so on a sharded keyspace its counts are those of one shard. The tool treats the server as vtgate when `information_schema` is scoped to one database, when `@@version` contains `Vitess`, or when `@@version_comment` is vtgate's build string. A warning in `analysis_gaps` says which
+- Column distinct counts (`column_statistics`): for each column that leads an index, InnoDB's estimate of its distinct values, which is the cardinality of the index's first key part. A column that leads several indexes gets the largest estimate. Prefix key parts such as `KEY (name(10))`, functional key parts, and indexes of empty tables or with no statistics yet are left out
 - Views: definitions, updatability, definer, security type
 - Stored procedures and functions: bodies, parameters, return types, definer, deterministic flag. A body reads `null` when the discovery user can see the routine but not its body; the global `SELECT` granted in the setup above shows every body
 - Triggers: events, timing, firing order, action statements. MySQL lists a trigger only to a user with the `TRIGGER` privilege on its table, which the setup above leaves out because it also allows creating and dropping triggers. Without it, the report has no triggers and records a gap saying they may be missing
@@ -195,6 +197,10 @@ For PlanetScale and most cloud-hosted MySQL instances, use `required` or higher.
 - CHECK constraints (MySQL 8.0.16+)
 - Partitioning details: method, expression, partition sizes
 - Per-database aggregates: object counts, storage engine distribution, index types, column types
+
+Row counts, data and index sizes, index cardinality and table update times are the server's own statistics, read from `information_schema`. A row count is an estimate. MySQL 8.0 and later cache these statistics, and by default return a cached value for up to a day (`information_schema_stats_expiry = 86400`). A table loaded after the cache was filled can then report far fewer rows than it holds. Discovery sets `information_schema_stats_expiry = 0` for its own session, so MySQL reads the statistics from the storage engine for each query.
+
+The setting changes only the discovery session, not the server. On a server with many tables, the schema analysis can take longer, because MySQL reads the storage engine for each table. MySQL 5.7 and MariaDB have no such cache and refuse the setting. Discovery then continues and records no gap. Any other server that refuses the setting can return cached values.
 
 ### Performance Analysis
 - Global status counter deltas (per-second and per-day rates)
@@ -318,6 +324,13 @@ ps-discovery database --engine mysql --host db.example.com -u root -W \
 
 Available MySQL analyzers: `config`, `schema`, `performance`, `replication`, `security`, `features`
 
+## Workload Capture
+
+`ps-discovery workload` records the query workload from the `performance_schema`
+statement digests over a few days, for sharding design. It is opt-in and
+separate from discovery. Turn it on with `mysql.workload.enabled: true`. See
+the MySQL section of [Query Workload Capture](workload_capture.md#mysql).
+
 ## Troubleshooting
 
 ### "PyMySQL is not installed" Error
@@ -354,7 +367,7 @@ pip install ".[mysql]"
 **Problem:** Some analysis modules report errors or missing data.
 
 **Solution:**
-- Check the `analysis_gaps` section of the JSON report for specific details
+- Check the `analysis_gaps` section of the JSON report for specific details. A gap for a failed query has `code: "query_failed"`, and its `section` names the part of the results that the query was for. See [Analysis gaps](output-format.md#analysis-gaps)
 - Ensure the user has `PROCESS` and `REPLICATION CLIENT` privileges
 - Some managed services restrict access to certain system tables — the tool reports these as gaps and continues with available data
 
