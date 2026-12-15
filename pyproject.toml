@@ -3,7 +3,7 @@ requires = ["setuptools>=45", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "planetscale-discovery-tools"
+name = "ps-discovery"
 version = "2.4.0"
 description = "Comprehensive database and cloud infrastructure discovery tools"
 authors = [{name = "PlanetScale", email = "engineering@planetscale.com"}]
@@ -102,4 +102,7 @@ Homepage = "https://planetscale.com"
 Documentation = "https://docs.planetscale.com"
 
 [tool.setuptools]
-packages = {find = {exclude = ["tests*", "*.tests*"]}}
+# Here "find" also finds namespace packages. Without "include", every directory
+# that holds a .py file, such as requirements/, goes into the wheel as a
+# top-level package.
+packages = {find = {include = ["planetscale_discovery", "planetscale_discovery.*"], exclude = ["tests*", "*.tests*"]}}

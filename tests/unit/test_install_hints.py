@@ -1,8 +1,8 @@
 """No customer-facing text tells users to install this project from an index.
 
-Neither `ps-discovery` nor `planetscale-discovery-tools` is published to a
-package index, so `pip install "ps-discovery[aws]"` would install whatever
-project owns that name there. Hints point at `./setup.sh` instead.
+Hints point at `./setup.sh`. It installs the hash-pinned versions in
+`requirements/setup-lock.txt`, and an install from an index resolves the
+dependencies again.
 """
 
 import re

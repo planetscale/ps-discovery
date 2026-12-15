@@ -12,7 +12,7 @@ import pathlib
 README = (pathlib.Path(__file__).parent / "README.md").read_text()
 
 setup(
-    name="planetscale-discovery-tools",
+    name="ps-discovery",
     version="2.4.0",
     description="Comprehensive database and cloud infrastructure discovery tools",
     long_description=README,
