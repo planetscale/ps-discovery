@@ -191,6 +191,8 @@ class MySQLConfig:
     ssl_cert: Optional[str] = None
     ssl_key: Optional[str] = None
     connection_timeout: int = 30
+    # mysql.workload: query workload capture on a MySQL server.
+    workload: WorkloadConfig = field(default_factory=WorkloadConfig)
 
 
 @dataclass
@@ -473,6 +475,26 @@ class ConfigManager:
             self._validate_config()
         return self.config
 
+    def _parse_workload(self, data: Any, where: str) -> WorkloadConfig:
+        """A workload block, from database.workload or mysql.workload."""
+        # Only the nested distributions block sets the distributions_* fields.
+        workload_data = {
+            k: v for k, v in (data or {}).items() if not k.startswith("distributions_")
+        }
+        dist = workload_data.pop("distributions", None) or {}
+        if not isinstance(dist, dict):
+            raise ValueError(
+                f"{where}.distributions must be a mapping "
+                "(by_column / explicit / hash_values)"
+            )
+        workload_data.update({f"distributions_{k}": v for k, v in dist.items()})
+        workload = self._apply_dict(WorkloadConfig(), workload_data)
+        for key in ("distributions_by_column", "distributions_explicit"):
+            value = getattr(workload, key)
+            if not isinstance(value, list):  # a lone entry is one entry
+                setattr(workload, key, [value] if value else [])
+        return workload
+
     @staticmethod
     def _apply_dict(target: Any, data: Optional[Dict[str, Any]]) -> Any:
         """Copy known keys from a config dict onto a dataclass instance.
@@ -522,25 +544,9 @@ class ConfigManager:
             db_config.schemas = db_data.get("schemas", db_config.schemas)
 
             if "workload" in db_data:
-                # Only the nested distributions block sets the distributions_* fields.
-                workload_data = {
-                    k: v
-                    for k, v in (db_data["workload"] or {}).items()
-                    if not k.startswith("distributions_")
-                }
-                dist = workload_data.pop("distributions", None) or {}
-                if not isinstance(dist, dict):
-                    raise ValueError(
-                        "database.workload.distributions must be a mapping "
-                        "(by_column / explicit / hash_values)"
-                    )
-                workload_data.update({f"distributions_{k}": v for k, v in dist.items()})
-                workload = self._apply_dict(WorkloadConfig(), workload_data)
-                for key in ("distributions_by_column", "distributions_explicit"):
-                    value = getattr(workload, key)
-                    if not isinstance(value, list):  # a lone entry is one entry
-                        setattr(workload, key, [value] if value else [])
-                db_config.workload = workload
+                db_config.workload = self._parse_workload(
+                    db_data["workload"], "database.workload"
+                )
 
             # Parse data_size config
             if "data_size" in db_data:
@@ -585,6 +591,10 @@ class ConfigManager:
             mysql_config.connection_timeout = my_data.get(
                 "connection_timeout", mysql_config.connection_timeout
             )
+            if "workload" in my_data:
+                mysql_config.workload = self._parse_workload(
+                    my_data["workload"], "mysql.workload"
+                )
 
         # Parse AWS config
         aws_config = AWSConfig()

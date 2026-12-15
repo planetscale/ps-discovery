@@ -3,15 +3,21 @@ MySQL Configuration Analysis Module
 Analyzes MySQL server configuration, version info, variables, and cloud platform detection.
 """
 
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 
-from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
+from planetscale_discovery.common.base_analyzer import (
+    QUERY_FAILED,
+    DatabaseAnalyzer,
+)
 
 
 class MySQLConfigAnalyzer(DatabaseAnalyzer):
     """Analyzes MySQL configuration and version information."""
 
     _variables_cache: Dict[str, str]
+    # The error text when SHOW GLOBAL VARIABLES failed. version_info is read
+    # from the variables, so it reports the same failure.
+    _variables_error: Optional[str] = None
 
     def analyze(self) -> Dict[str, Any]:
         cloud_platform = self._detect_cloud_platform()
@@ -31,6 +37,11 @@ class MySQLConfigAnalyzer(DatabaseAnalyzer):
     def _get_version_info(self) -> Dict[str, Any]:
         try:
             variables = self._get_all_variables()
+            if self._variables_error is not None:
+                return {
+                    "error": f"Failed to get variables: {self._variables_error}",
+                    "code": QUERY_FAILED,
+                }
             version = variables.get("version", "")
             version_comment = variables.get("version_comment", "")
             version_compile_os = variables.get("version_compile_os", "")
@@ -84,8 +95,17 @@ class MySQLConfigAnalyzer(DatabaseAnalyzer):
             self._variables_cache = {row[0]: row[1] for row in rows}
             return self._variables_cache
         except Exception as e:
-            self.add_error(f"Failed to get variables: {e}", e)
-            return {}
+            self.add_error(
+                f"Failed to get variables: {e}",
+                e,
+                section="all_variables",
+                code=QUERY_FAILED,
+            )
+            # Keep the failure, so that the other sections do not run the
+            # query again and record the same error once for each call.
+            self._variables_cache = {}
+            self._variables_error = str(e)
+            return self._variables_cache
 
     def _detect_cloud_platform(self) -> Dict[str, Any]:
         variables = self._get_all_variables()
@@ -149,8 +169,11 @@ class MySQLConfigAnalyzer(DatabaseAnalyzer):
             self.add_warning(
                 f"Could not read RDS configuration: {e}. "
                 "Grant EXECUTE ON PROCEDURE mysql.rds_show_configuration "
-                "to the discovery user for full RDS binlog retention data."
+                "to the discovery user for full RDS binlog retention data.",
+                section="rds_config",
+                code=QUERY_FAILED,
             )
             rds_config["error"] = str(e)
+            rds_config["code"] = QUERY_FAILED
 
         return rds_config

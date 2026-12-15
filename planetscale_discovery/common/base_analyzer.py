@@ -4,8 +4,11 @@ Base analyzer class for consistent interface across all discovery modules.
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timezone
+
+# The code on an error, and on its analysis gap, when a query failed.
+QUERY_FAILED = "query_failed"
 
 
 class BaseAnalyzer(ABC):
@@ -22,18 +25,33 @@ class BaseAnalyzer(ABC):
     def analyze(self) -> Dict[str, Any]:
         """Perform the analysis and return results."""
 
-    def add_error(self, message: str, exception: Exception = None):
+    def add_error(
+        self,
+        message: str,
+        exception: Exception = None,
+        section: Optional[str] = None,
+        code: Optional[str] = None,
+    ):
         """Add an error message, keeping the underlying exception detail.
 
         The exception text is what makes an error actionable ("Unknown column
         'generation_expression'"), so it is recorded on the entry and appended
         to the log line unless the caller already folded it into the message.
+
+        section names the key in this analyzer's results that the failure left
+        empty or incomplete, as a dotted path for a nested key. code says what
+        failed, such as QUERY_FAILED. Both go into the analysis gap, so a reader
+        does not have to parse the message.
         """
         error_entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "message": message,
             "analyzer": self.__class__.__name__,
         }
+        if code is not None:
+            error_entry["code"] = code
+        if section is not None:
+            error_entry["section"] = section
 
         detail = message
         if exception is not None:
@@ -45,16 +63,45 @@ class BaseAnalyzer(ABC):
         self.errors.append(error_entry)
         self.logger.error(f"{self.__class__.__name__}: {detail}")
 
-    def add_warning(self, message: str):
-        """Add a warning message."""
+    def add_warning(
+        self,
+        message: str,
+        section: Optional[str] = None,
+        code: Optional[str] = None,
+    ):
+        """Add a warning message, with a section and code as add_error takes."""
         warning_entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "message": message,
             "analyzer": self.__class__.__name__,
         }
+        if code is not None:
+            warning_entry["code"] = code
+        if section is not None:
+            warning_entry["section"] = section
 
         self.warnings.append(warning_entry)
         self.logger.warning(f"{self.__class__.__name__}: {message}")
+
+    def add_partial_read_warning(
+        self, read: str, items: str, failures: List[Tuple[str, Exception]]
+    ):
+        """Add one warning for the items whose read of `read` failed.
+
+        failures holds the name of each item and its error. There is one
+        warning for each read, not one for each item: when a lost connection
+        or a missing privilege stops the read for every table, a gap for each
+        table would bury the rest of the report.
+        """
+        if not failures:
+            return
+        names = ", ".join(name for name, _ in failures[:5])
+        if len(failures) > 5:
+            names += f" and {len(failures) - 5} more"
+        self.add_warning(
+            f"Could not get {read} for {len(failures)} {items}: {names}. "
+            f"First error: {str(failures[0][1]).strip()}"
+        )
 
     def get_analysis_metadata(self) -> Dict[str, Any]:
         """Get metadata about this analysis run."""
@@ -127,13 +174,20 @@ class DatabaseAnalyzer(BaseAnalyzer):
         self.connection = connection
 
     def execute_query(
-        self, query: str, params: tuple = None, raise_on_error: bool = False
+        self,
+        query: str,
+        params: tuple = None,
+        raise_on_error: bool = False,
+        section: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Execute a query and return results as list of dictionaries.
 
         Pass raise_on_error when the caller needs to tell "the server rejected
         this query" apart from "the query returned no rows" -- probing for a
         column or table that only exists on newer server versions, for example.
+
+        Otherwise a failure is recorded as an error with code QUERY_FAILED and
+        the given section, the key in the results that the rows were for.
         """
         try:
             cursor = self.connection.cursor()
@@ -157,10 +211,17 @@ class DatabaseAnalyzer(BaseAnalyzer):
             # is readable, and keep the full statement at debug level.
             self.logger.debug(f"Failed query: {query}")
             condensed = " ".join(query.split())
-            self.add_error(f"Query execution failed: {condensed[:300]}", e)
+            self.add_error(
+                f"Query execution failed: {condensed[:300]}",
+                e,
+                section=section,
+                code=QUERY_FAILED,
+            )
             return []
 
-    def execute_query_single(self, query: str, params: tuple = None) -> Dict[str, Any]:
+    def execute_query_single(
+        self, query: str, params: tuple = None, section: Optional[str] = None
+    ) -> Dict[str, Any]:
         """Execute a query and return single result."""
-        results = self.execute_query(query, params)
+        results = self.execute_query(query, params, section=section)
         return results[0] if results else {}

@@ -75,3 +75,68 @@ class TestExecuteQuery:
 
         # A probe that is expected to fail must not pollute the error list
         assert analyzer.errors == []
+
+
+class TestQueryFailureCode:
+    """A reader tells which section failed by code and section, not by the
+    message text."""
+
+    def test_a_failed_query_records_its_code_and_section(self):
+        cursor = MagicMock()
+        cursor.execute.side_effect = Exception("SELECT command denied to user")
+        analyzer = _analyzer(cursor)
+
+        analyzer.execute_query(
+            "SELECT trigger_name FROM information_schema.triggers",
+            section="trigger_analysis",
+        )
+
+        entry = analyzer.errors[0]
+        assert entry.get("code") == "query_failed"
+        assert entry.get("section") == "trigger_analysis"
+        assert entry["message"] == (
+            "Query execution failed: "
+            "SELECT trigger_name FROM information_schema.triggers"
+        )
+
+    def test_a_single_row_query_records_its_section(self):
+        cursor = MagicMock()
+        cursor.execute.side_effect = Exception("SELECT command denied to user")
+        analyzer = _analyzer(cursor)
+
+        assert (
+            analyzer.execute_query_single(
+                "SELECT COUNT(*) AS cnt FROM information_schema.partitions",
+                section="technologies_detected.partitioning",
+            )
+            == {}
+        )
+
+        entry = analyzer.errors[0]
+        assert entry.get("section") == "technologies_detected.partitioning"
+        assert entry.get("code") == "query_failed"
+
+    def test_an_error_given_no_code_or_section_has_neither_key(self):
+        """Catches every error marked as a failed query."""
+        analyzer = _analyzer()
+
+        analyzer.add_error("Failed to get version info: bad version string")
+
+        assert "code" not in analyzer.errors[0]
+        assert "section" not in analyzer.errors[0]
+
+    def test_a_warning_records_its_code_and_section(self):
+        """Catches a failed query reported as a warning without its section."""
+        analyzer = _analyzer()
+
+        analyzer.add_warning(
+            "SSL status unavailable: denied", section="ssl_status", code="query_failed"
+        )
+        analyzer.add_warning("Processlist shows 3 of 40 connected threads")
+
+        assert [(w.get("section"), w.get("code")) for w in analyzer.warnings] == [
+            ("ssl_status", "query_failed"),
+            (None, None),
+        ]
+        assert "code" not in analyzer.warnings[1]
+        assert "section" not in analyzer.warnings[1]

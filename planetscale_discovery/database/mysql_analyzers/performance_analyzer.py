@@ -6,7 +6,10 @@ Collects status counters (two snapshots) and processlist summary.
 import time
 from typing import Dict, Any
 
-from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
+from planetscale_discovery.common.base_analyzer import (
+    QUERY_FAILED,
+    DatabaseAnalyzer,
+)
 
 
 class MySQLPerformanceAnalyzer(DatabaseAnalyzer):
@@ -44,7 +47,12 @@ class MySQLPerformanceAnalyzer(DatabaseAnalyzer):
             cursor.close()
             return {row[0]: row[1] for row in rows}
         except Exception as e:
-            self.add_error(f"Failed to collect status: {e}", e)
+            self.add_error(
+                f"Failed to collect status: {e}",
+                e,
+                section="status_counters",
+                code=QUERY_FAILED,
+            )
             return {}
 
     def _get_status_counters(self) -> Dict[str, Any]:
@@ -52,7 +60,10 @@ class MySQLPerformanceAnalyzer(DatabaseAnalyzer):
         try:
             status1 = self._collect_status()
             if not status1:
-                return {"error": "Failed to collect first status snapshot"}
+                return {
+                    "error": "Failed to collect first status snapshot",
+                    "code": QUERY_FAILED,
+                }
 
             uptime_str = status1.get("Uptime", "0")
             uptime = int(uptime_str) if uptime_str.isdigit() else 0
@@ -165,8 +176,13 @@ class MySQLPerformanceAnalyzer(DatabaseAnalyzer):
 
             return summary
         except Exception as e:
-            self.add_error(f"Failed to get processlist summary: {e}", e)
-            return {"error": str(e)}
+            self.add_error(
+                f"Failed to get processlist summary: {e}",
+                e,
+                section="processlist_summary",
+                code=QUERY_FAILED,
+            )
+            return {"error": str(e), "code": QUERY_FAILED}
 
     def _get_lock_analysis(self) -> Dict[str, Any]:
         """Collect InnoDB lock/deadlock stats from status counters and performance_schema."""
@@ -198,7 +214,12 @@ class MySQLPerformanceAnalyzer(DatabaseAnalyzer):
                 counters[row[0]] = int(val) if val.isdigit() else val
             result["counters"] = counters
         except Exception as e:
-            self.add_error(f"Failed to get lock status counters: {e}", e)
+            self.add_error(
+                f"Failed to get lock status counters: {e}",
+                e,
+                section="lock_analysis.counters",
+                code=QUERY_FAILED,
+            )
             result["counters"] = {}
 
         # Try performance_schema.data_lock_waits for current lock waits (MySQL 8.0+)

@@ -5,7 +5,10 @@ Detects MySQL features relevant to PlanetScale migration assessment.
 
 from typing import Dict, Any
 
-from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
+from planetscale_discovery.common.base_analyzer import (
+    QUERY_FAILED,
+    DatabaseAnalyzer,
+)
 
 SYSTEM_DATABASES = frozenset(
     [
@@ -43,7 +46,12 @@ class MySQLFeatureAnalyzer(DatabaseAnalyzer):
             cursor.close()
             return {row[0]: row[1] for row in rows}
         except Exception as e:
-            self.add_error(f"Failed to get variables for feature detection: {e}", e)
+            self.add_error(
+                f"Failed to get variables for feature detection: {e}",
+                e,
+                section="technologies_detected",
+                code=QUERY_FAILED,
+            )
             return {}
 
     def _detect_technologies(self, variables: Dict[str, str]) -> Dict[str, Any]:
@@ -70,7 +78,11 @@ class MySQLFeatureAnalyzer(DatabaseAnalyzer):
                 WHERE s.index_type = 'FULLTEXT'
                 AND {filter_clause}
             """
-            result = self.execute_query_single(query, self._filter_params)
+            result = self.execute_query_single(
+                query,
+                self._filter_params,
+                section="technologies_detected.full_text_indexing",
+            )
             return int(result.get("cnt", 0)) > 0
         except Exception:
             return False
@@ -87,7 +99,11 @@ class MySQLFeatureAnalyzer(DatabaseAnalyzer):
                 )
                 AND {filter_clause}
             """
-            result = self.execute_query_single(query, self._filter_params)
+            result = self.execute_query_single(
+                query,
+                self._filter_params,
+                section="technologies_detected.geospatial_types",
+            )
             return int(result.get("cnt", 0)) > 0
         except Exception:
             return False
@@ -100,7 +116,11 @@ class MySQLFeatureAnalyzer(DatabaseAnalyzer):
                 FROM information_schema.referential_constraints
                 WHERE {filter_clause}
             """
-            result = self.execute_query_single(query, self._filter_params)
+            result = self.execute_query_single(
+                query,
+                self._filter_params,
+                section="technologies_detected.foreign_keys",
+            )
             return int(result.get("cnt", 0)) > 0
         except Exception:
             return False
@@ -114,7 +134,11 @@ class MySQLFeatureAnalyzer(DatabaseAnalyzer):
                 WHERE partition_name IS NOT NULL
                 AND {filter_clause}
             """
-            result = self.execute_query_single(query, self._filter_params)
+            result = self.execute_query_single(
+                query,
+                self._filter_params,
+                section="technologies_detected.partitioning",
+            )
             return int(result.get("cnt", 0)) > 0
         except Exception:
             return False
@@ -129,7 +153,11 @@ class MySQLFeatureAnalyzer(DatabaseAnalyzer):
                 AND engine = 'InnoDB'
                 AND {filter_clause}
             """
-            result = self.execute_query_single(query, self._filter_params)
+            result = self.execute_query_single(
+                query,
+                self._filter_params,
+                section="technologies_detected.innodb_compression",
+            )
             return int(result.get("cnt", 0)) > 0
         except Exception:
             return False
