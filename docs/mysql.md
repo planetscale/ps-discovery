@@ -6,7 +6,8 @@ The PlanetScale Discovery CLI can analyze MySQL and MySQL-compatible databases i
 
 > **Cloud provider support:** MySQL discovery is supported on AWS RDS MySQL,
 > Aurora MySQL, GCP Cloud SQL MySQL, and Azure Database for MySQL Flexible
-> Server. The Supabase, Heroku Postgres, and Neon providers are PostgreSQL-only.
+> Server. The Supabase, Heroku Postgres, Neon, and Render providers are
+> PostgreSQL-only.
 
 ## Prerequisites
 

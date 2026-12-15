@@ -297,6 +297,48 @@ class TestConfigManager:
         finally:
             os.unlink(config_file)
 
+    def test_load_render_from_yaml_file(self):
+        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".yaml") as f:
+            config_data = {
+                "providers": {
+                    "render": {
+                        "enabled": True,
+                        "api_key": "rnd_yaml_key",
+                        "owner_id": "tea-yaml",
+                        "target_database": "dpg-yaml-a",
+                        "discover_all": False,
+                    }
+                }
+            }
+            yaml.dump(config_data, f)
+            config_file = f.name
+
+        try:
+            config = ConfigManager(config_file).load_config(validate=False)
+
+            assert config.render.enabled is True
+            assert config.render.api_key == "rnd_yaml_key"
+            assert config.render.owner_id == "tea-yaml"
+            assert config.render.target_database == "dpg-yaml-a"
+            assert config.render.discover_all is False
+        finally:
+            os.unlink(config_file)
+
+    def test_load_render_from_environment(self):
+        env = {
+            "RENDER_ENABLED": "true",
+            "RENDER_API_KEY": "rnd_env_key",
+            "RENDER_OWNER_ID": "tea-env",
+            "RENDER_TARGET_DATABASE": "orders-db",
+        }
+        with patch.dict(os.environ, env):
+            config = ConfigManager().load_config(validate=False)
+
+        assert config.render.enabled is True
+        assert config.render.api_key == "rnd_env_key"
+        assert config.render.owner_id == "tea-env"
+        assert config.render.target_database == "orders-db"
+
     def test_load_snowflake_from_yaml_file(self):
         with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".yaml") as f:
             config_data = {
@@ -943,6 +985,18 @@ class TestResolveModules:
         config.snowflake.enabled = True
         assert resolve_modules(config, None) == ["cloud"]
 
+    def test_infer_cloud_render(self):
+        config = DiscoveryConfig()
+        config.render.enabled = True
+        assert resolve_modules(config, None) == ["cloud"]
+
+    def test_apply_providers_override_render(self):
+        config = DiscoveryConfig()
+        config.neon.enabled = True
+        apply_providers_override(config, ["render"])
+        assert config.render.enabled is True
+        assert config.neon.enabled is False
+
     def test_apply_providers_override_snowflake(self):
         config = DiscoveryConfig()
         config.aws.enabled = True
@@ -1036,6 +1090,18 @@ class TestSelfDescribingTemplate:
             data = yaml.safe_load(path.read_text())
             # Supabase access_token lives at the top level of the block.
             assert "access_token" in data["providers"]["supabase"]
+
+    def test_yaml_template_render_block(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.yaml"
+            ConfigManager().save_config_template(
+                str(path), providers=["render"], engines=["postgres"]
+            )
+            data = yaml.safe_load(path.read_text())
+            assert data["providers"]["render"]["enabled"] is True
+            assert data["providers"]["render"]["discover_all"] is True
+            assert "api_key" in data["providers"]["render"]
+            assert "RENDER_API_KEY" in path.read_text()
 
     def test_yaml_template_snowflake_block(self):
         with tempfile.TemporaryDirectory() as d:

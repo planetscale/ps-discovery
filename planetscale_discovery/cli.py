@@ -95,7 +95,7 @@ may be used with no subcommand: `ps-discovery --config config.yaml`.
     )
     config_parser.add_argument(
         "--providers",
-        help="Comma-separated list of cloud providers to include (aws,gcp,azure,supabase,heroku,neon,planetscale,snowflake). If not specified, only database and output sections are generated.",
+        help="Comma-separated list of cloud providers to include (aws,gcp,azure,supabase,heroku,neon,render,planetscale,snowflake). If not specified, only database and output sections are generated.",
         default=None,
     )
     config_parser.add_argument(
@@ -168,7 +168,7 @@ def add_shared_run_args(
         "--providers",
         default=default(None),
         help=(
-            "Comma-separated list of cloud providers (aws,gcp,azure,supabase,heroku,neon,planetscale,snowflake). "
+            "Comma-separated list of cloud providers (aws,gcp,azure,supabase,heroku,neon,render,planetscale,snowflake). "
             "Overrides the enabled providers in the config file."
         ),
     )
@@ -293,6 +293,21 @@ def add_cloud_args(parser: argparse.ArgumentParser) -> None:
     cloud_group.add_argument(
         "--neon-org-id",
         help="Filter Neon projects to a specific organization",
+    )
+
+    cloud_group.add_argument(
+        "--render-api-key",
+        help="Render API key for authentication",
+    )
+
+    cloud_group.add_argument(
+        "--render-owner-id",
+        help="Limit Render discovery to one workspace (owner ID)",
+    )
+
+    cloud_group.add_argument(
+        "--render-target-database",
+        help="Target a specific Render Postgres database (ID or name)",
     )
 
     cloud_group.add_argument(
@@ -472,6 +487,16 @@ def run_cloud_discovery(config: Any, args: argparse.Namespace) -> Dict[str, Any]
 
     if hasattr(args, "neon_org_id") and args.neon_org_id:
         config.neon.org_id = args.neon_org_id
+
+    # Render-specific overrides
+    if getattr(args, "render_api_key", None):
+        config.render.api_key = args.render_api_key
+
+    if getattr(args, "render_owner_id", None):
+        config.render.owner_id = args.render_owner_id
+
+    if getattr(args, "render_target_database", None):
+        config.render.target_database = args.render_target_database
 
     # PlanetScale-specific overrides
     if (
@@ -1019,6 +1044,48 @@ def generate_summary_markdown(
                     lines.append(
                         f"- **Plans:** {', '.join(f'{k} ({v})' for k, v in plan_tiers.items())}"
                     )
+                lines.append("")
+
+            elif provider_name == "render":
+                lines.append(
+                    f"- **Workspaces:** {provider_summary.get('total_workspaces', 0)}"
+                )
+                lines.append(
+                    f"- **Postgres databases:** {provider_summary.get('total_databases', 0)} "
+                    f"({provider_summary.get('read_replicas', 0)} read replica(s))"
+                )
+                pg_versions = provider_summary.get("pg_versions", [])
+                if pg_versions:
+                    lines.append(
+                        f"- **PostgreSQL versions:** {', '.join(str(v) for v in pg_versions)}"
+                    )
+                plans = provider_summary.get("plans", {})
+                if plans:
+                    lines.append(
+                        f"- **Plans:** {', '.join(f'{k} ({v})' for k, v in plans.items())}"
+                    )
+                databases = provider_data.get("databases", [])
+                if databases:
+                    lines.extend(
+                        [
+                            "",
+                            "| Database | Role | Plan | Version | Disk | HA | Pooling | Region | Status |",
+                            "|----------|------|------|---------|------|----|---------|--------|--------|",
+                        ]
+                    )
+                    for db in databases:
+                        disk = db.get("disk_size_gb")
+                        lines.append(
+                            f"| {db.get('name', '')} "
+                            f"| {db.get('role', '')} "
+                            f"| {db.get('plan', '')} "
+                            f"| {db.get('version', '')} "
+                            f"| {str(disk) + 'GB' if disk else ''} "
+                            f"| {'Yes' if db.get('high_availability_enabled') else 'No'} "
+                            f"| {db.get('connection_pool') or ''} "
+                            f"| {db.get('region', '')} "
+                            f"| {db.get('status', '')} |"
+                        )
                 lines.append("")
 
             elif provider_name == "planetscale":

@@ -56,13 +56,18 @@ GRANT pg_read_all_stats TO planetscale_discovery; -- PostgreSQL 10+
 
 This script works with managed PostgreSQL services:
 
-- **AWS RDS/Aurora PostgreSQL**: Works with standard RDS permissions
-- **GCP Cloud SQL/AlloyDB**: Works with standard CloudSQL permissions
-- **Azure Database for PostgreSQL**: Works with standard Azure permissions
-- **Supabase**: Works with the `postgres` superuser
-- **Heroku Postgres**: Works with standard Heroku permissions
-- **Neon**: Works with the project's default `neondb_owner` role
-- **Self-hosted PostgreSQL**: Works with any user that has database read access
+- **AWS RDS/Aurora PostgreSQL**
+- **GCP Cloud SQL/AlloyDB**
+- **Azure Database for PostgreSQL**
+- **Supabase**
+- **Heroku Postgres**
+- **Neon**
+- **Render Postgres**
+- **Self-hosted PostgreSQL**
+
+On each of them, use the dedicated role above rather than an admin role such as `postgres` on Supabase, `neondb_owner` on Neon, or the default user that Render creates with the database. Create the role with the admin role, then run the script as the new role.
+
+Connect directly or through a session-mode pooler. A transaction-mode pooler can send each statement to a different server connection, so the session settings the script makes first would not apply to the queries that follow.
 
 Some replication and advanced statistics views may not be accessible on managed services - the script handles this gracefully.
 

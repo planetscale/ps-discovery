@@ -209,6 +209,26 @@ class TestCloudArguments:
         )
         assert args.snowflake_account == "xy12345"
 
+    def test_render_arguments(self):
+        parser = create_main_parser()
+        args = parser.parse_args(
+            [
+                "cloud",
+                "--providers",
+                "render",
+                "--render-api-key",
+                "rnd_key",
+                "--render-owner-id",
+                "tea-1",
+                "--render-target-database",
+                "dpg-1",
+            ]
+        )
+        assert args.providers == "render"
+        assert args.render_api_key == "rnd_key"
+        assert args.render_owner_id == "tea-1"
+        assert args.render_target_database == "dpg-1"
+
     def test_regions_argument(self):
         """Test --regions argument."""
         parser = create_main_parser()
@@ -535,6 +555,8 @@ class TestErrorHandling:
             "SUPABASE_ENABLED",
             "HEROKU_ENABLED",
             "NEON_ENABLED",
+            "RENDER_ENABLED",
+            "PLANETSCALE_ENABLED",
             "PGDATABASE",
         ):
             monkeypatch.delenv(var, raising=False)

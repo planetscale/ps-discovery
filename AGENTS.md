@@ -110,7 +110,7 @@ send it.
 | Citus extension | detected automatically, nothing to set. With Citus tables, every active primary node must be reachable during the run | [Citus Extension Support](docs/citus.md) |
 | CockroachDB | `engine: postgres`; detected automatically. Needs the CockroachDB system privileges and, on secure clusters, TLS settings | [CockroachDB Support](docs/cockroachdb.md) |
 
-Supported providers: AWS, GCP, Azure, Supabase, Heroku, Neon,
+Supported providers: AWS, GCP, Azure, Supabase, Heroku, Neon, Render,
 PlanetScale, and Snowflake.
 
 ## Query workload capture (optional)

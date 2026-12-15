@@ -116,7 +116,7 @@ unchanged. There, `table_counts` holds every table type, `regular` included.
 
 `cloud_results.providers` holds one entry per provider that ran, keyed by
 provider name (`aws`, `gcp`, `azure`, `supabase`, `heroku`, `neon`,
-`planetscale`). Each entry carries the provider's own scope identifier, the
+`render`, `planetscale`). Each entry carries the provider's own scope identifier, the
 regions analyzed, per-region resources, a summary, and complexity factors.
 
 ## Markdown Summary Sections

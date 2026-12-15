@@ -18,6 +18,7 @@ from planetscale_discovery.cloud.analyzers.neon_analyzer import NeonAnalyzer
 from planetscale_discovery.cloud.analyzers.planetscale_analyzer import (
     PlanetScaleAnalyzer,
 )
+from planetscale_discovery.cloud.analyzers.render_analyzer import RenderAnalyzer
 from planetscale_discovery.cloud.analyzers.supabase_analyzer import (
     SupabaseAnalyzer,
 )
@@ -37,6 +38,12 @@ PROVIDERS = [
         lambda token: SimpleNamespace(api_key=token),
         f"Bearer {SECRET}",
         id="neon",
+    ),
+    pytest.param(
+        RenderAnalyzer,
+        lambda token: SimpleNamespace(api_key=token),
+        f"Bearer {SECRET}",
+        id="render",
     ),
     pytest.param(
         SupabaseAnalyzer,
@@ -131,6 +138,7 @@ def test_an_authentication_exception_is_recorded_without_its_text(
     [
         (HerokuAnalyzer, SimpleNamespace(api_key=None), {"HEROKU_API_KEY"}, "Bearer"),
         (NeonAnalyzer, SimpleNamespace(api_key=None), {"NEON_API_KEY"}, "Bearer"),
+        (RenderAnalyzer, SimpleNamespace(api_key=None), {"RENDER_API_KEY"}, "Bearer"),
         (
             SupabaseAnalyzer,
             SimpleNamespace(access_token=None),
@@ -144,7 +152,7 @@ def test_an_authentication_exception_is_recorded_without_its_text(
             None,
         ),
     ],
-    ids=["heroku", "neon", "supabase", "planetscale"],
+    ids=["heroku", "neon", "render", "supabase", "planetscale"],
 )
 def test_a_credential_from_the_environment_is_trimmed_too(
     analyzer_class, config, env, header

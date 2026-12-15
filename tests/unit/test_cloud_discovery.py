@@ -419,6 +419,65 @@ class TestCloudDiscoveryTool:
         assert len(results["errors"]) > 0
         assert "Neon" in results["errors"][0]["message"]
 
+    @patch("planetscale_discovery.cloud.analyzers.render_analyzer.RenderAnalyzer")
+    def test_discover_render(self, mock_render_analyzer_class):
+        """Test Render discovery"""
+        mock_analyzer = MagicMock()
+        mock_analyzer.authenticate.return_value = True
+        mock_analyzer.analyze.return_value = {
+            "workspaces": [{"id": "tea-1", "name": "Team"}],
+            "databases": [{"id": "dpg-1", "name": "orders-db", "region": "oregon"}],
+            "summary": {"total_databases": 1, "regions": ["oregon"]},
+        }
+        mock_render_analyzer_class.return_value = mock_analyzer
+
+        config = DiscoveryConfig()
+        config.render.enabled = True
+
+        tool = CloudDiscoveryTool(config)
+        results = tool.discover()
+
+        assert "render" in results["providers"]
+        assert len(results["providers"]["render"]["databases"]) == 1
+        assert results["summary"]["total_databases"] == 1
+        assert results["summary"]["regions"] == ["oregon"]
+        mock_analyzer.authenticate.assert_called_once()
+        mock_analyzer.analyze.assert_called_once()
+
+    @patch("planetscale_discovery.cloud.analyzers.render_analyzer.RenderAnalyzer")
+    def test_discover_render_authentication_failure(self, mock_render_analyzer_class):
+        """Test Render discovery with authentication failure"""
+        mock_analyzer = MagicMock()
+        mock_analyzer.authenticate.return_value = False
+        mock_analyzer.errors = [{"message": "No Render API key provided"}]
+        mock_render_analyzer_class.return_value = mock_analyzer
+
+        config = DiscoveryConfig()
+        config.render.enabled = True
+
+        tool = CloudDiscoveryTool(config)
+        results = tool.discover()
+
+        assert "render" not in results["providers"]
+        assert results["errors"] == [{"message": "No Render API key provided"}]
+        mock_analyzer.analyze.assert_not_called()
+
+    @patch("planetscale_discovery.cloud.analyzers.render_analyzer.RenderAnalyzer")
+    def test_discover_render_exception(self, mock_render_analyzer_class):
+        """Test Render discovery handles exceptions gracefully"""
+        mock_analyzer = MagicMock()
+        mock_analyzer.authenticate.side_effect = Exception("Render test exception")
+        mock_render_analyzer_class.return_value = mock_analyzer
+
+        config = DiscoveryConfig()
+        config.render.enabled = True
+
+        tool = CloudDiscoveryTool(config)
+        results = tool.discover()
+
+        assert len(results["errors"]) > 0
+        assert "Render" in results["errors"][0]["message"]
+
     @patch(
         "planetscale_discovery.cloud.analyzers.planetscale_analyzer.PlanetScaleAnalyzer"
     )

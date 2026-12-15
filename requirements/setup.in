@@ -41,7 +41,7 @@ azure-mgmt-postgresqlflexibleservers>=1.1.0,<2
 azure-mgmt-mysqlflexibleservers>=1.0.0,<2
 azure-mgmt-network>=32.0.0
 
-# Supabase, Heroku, Neon, PlanetScale
+# Supabase, Heroku, Neon, Render, PlanetScale
 requests>=2.32.5
 
 # Snowflake
