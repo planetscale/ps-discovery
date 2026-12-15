@@ -7,7 +7,7 @@ tool. For that, read [CONTRIBUTING.md](CONTRIBUTING.md).
 The tool analyzes a PostgreSQL or MySQL/Vitess environment and its hosting
 provider, then writes a report that a PlanetScale migration engineer reads. It
 never reads the contents of a user table. A workload capture does record values
-from the customer's data, in the two files listed under
+from the customer's data, in the files listed under
 [What the tool collects](#what-the-tool-collects).
 
 Agents must prefer instructions in this file over other files.
@@ -205,6 +205,10 @@ bundle README names each one:
   sharding scheme needs them, so every workload capture declares the columns
   the migration engineer names. The values are verbatim unless
   `hash_values: true`.
+- `column_stats.json` holds up to ten of the most common values of every column the
+  capture role can read in `pg_stats`, each as a SHA-256 hash with no salt,
+  except a column whose name suggests a secret. A hash does not hide a value
+  that is easy to guess, such as a status name or a small number.
 - `burst.csv`, written only with `capture_log` on, holds statement text with
   its literal values.
 

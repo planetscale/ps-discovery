@@ -3,6 +3,10 @@ import io as _io
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from planetscale_discovery.workload.burst.collector import (
+    SKIP_ALREADY_READ,
+    SKIP_NOT_CSV,
+)
 from planetscale_discovery.workload.burst.coverage import coverage, representativeness
 from planetscale_discovery.workload.logs.timestamps import (
     parse_log_stamp,
@@ -235,6 +239,171 @@ def _valid_rate(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if 0 < value <= 1 else None
+
+
+# Each known reason the query log may not hold every statement of the capture
+# window. An empty list is not a guarantee: a server can lose log lines that no
+# reader sees.
+SHORT_NO_LOG = "no_log"
+SHORT_NO_WINDOW = "no_window"
+SHORT_READ_UNREADABLE = "read_unreadable"
+SHORT_BOUNDS_UNKNOWN = "bounds_unknown"
+SHORT_GAP = "gap"
+SHORT_SAMPLED = "sampled"
+SHORT_RATE_UNKNOWN = "rate_unknown"
+SHORT_RECORDS_LOST = "records_lost"
+SHORT_FILES_NOT_READ = "files_not_read"
+
+# A read leaves these files out on purpose. It could not read any other file
+# that it skipped. The producers write the same constants.
+_SKIPPED_ON_PURPOSE = frozenset({SKIP_NOT_CSV, SKIP_ALREADY_READ})
+
+# pgAudit counts of records that were in the log and became no statement. The
+# records of other commands, of ERROR lines and of function bodies, and the
+# lines that are not audit records, are left out on purpose, so they are not
+# counted here.
+_LOST_RECORDS = ("malformed", "incomplete_chunks", "unmatched")
+
+
+def log_reads(
+    bursts: Sequence[Dict[str, Any]], merged: Dict[str, Any]
+) -> Dict[str, Any]:
+    """How the query log's reads covered the capture window, for manifest.json.
+
+    Each read in the window gives its bounds, sample rate and losses. ``gaps``
+    are the parts of the window that no read covered, or None when a read's
+    bounds or the window are not known. ``known_shortfalls`` names each known
+    reason the log may not hold every statement of the window.
+    """
+    in_window, outside, unreadable, _ = _bursts_in_window(bursts or [], merged)
+    window = merged.get("coverage") or {}
+    start_text, end_text = window.get("window_start"), window.get("window_end")
+    start, end = _instant(start_text), _instant(end_text)
+    # Its statements place a burst for burst.csv. A read whose statements fall
+    # outside the window can still have read part of it, when the host's clock
+    # differs from the server's, so its bounds place it too.
+    in_window = in_window + [
+        burst for burst in outside if _read_meets(burst, start, end)
+    ]
+
+    shortfalls: Set[str] = set()
+    if not in_window and not unreadable:
+        shortfalls.add(SHORT_NO_LOG)
+    if unreadable:
+        shortfalls.add(SHORT_READ_UNREADABLE)
+    window_known = start is not None and end is not None and end > start
+    if not window_known:
+        shortfalls.add(SHORT_NO_WINDOW)
+
+    reads = sorted(
+        (_read(burst) for burst in in_window), key=lambda read: _sort_key(read["start"])
+    )
+    for read in reads:
+        if read["bounds"] != "read":
+            shortfalls.add(SHORT_BOUNDS_UNKNOWN)
+        if read["sample_rate"] is None:
+            shortfalls.add(SHORT_RATE_UNKNOWN)
+        elif read["sample_rate"] < 1:
+            shortfalls.add(SHORT_SAMPLED)
+        if read["records_lost"]:
+            shortfalls.add(SHORT_RECORDS_LOST)
+        if read["files_not_read"]:
+            shortfalls.add(SHORT_FILES_NOT_READ)
+
+    gaps: Optional[List[Dict[str, Any]]] = None
+    if window_known and SHORT_BOUNDS_UNKNOWN not in shortfalls:
+        # A read that read no file covered nothing.
+        covering = [read for read in reads if read["files_read"]]
+        gaps = _gaps(start_text, end_text, covering)
+        if gaps:
+            shortfalls.add(SHORT_GAP)
+
+    return {"reads": reads, "gaps": gaps, "known_shortfalls": sorted(shortfalls)}
+
+
+def _read(burst: Dict[str, Any]) -> Dict[str, Any]:
+    """One read's facts. Without its read bounds, its first and last statement
+    stand in, and say only that the read held statements between them."""
+    read_start, read_end = burst.get("read_start"), burst.get("read_end")
+    bounded = _instant(read_start) is not None and _instant(read_end) is not None
+    loss = burst.get("loss_summary")
+    return {
+        "start": read_start if bounded else burst.get("window_start"),
+        "end": read_end if bounded else burst.get("window_end"),
+        "bounds": "read" if bounded else "statements",
+        "source": burst.get("source"),
+        "sample_rate": _valid_rate(burst.get("sample_rate")),
+        "files_read": len(burst.get("files_read") or []),
+        "files_not_read": sum(
+            1
+            for skipped in burst.get("files_skipped") or []
+            if not isinstance(skipped, dict)
+            or skipped.get("why") not in _SKIPPED_ON_PURPOSE
+        ),
+        # None when the reader keeps no count, which is not a count of zero.
+        "records_lost": _records_lost(loss),
+    }
+
+
+def _records_lost(loss: Any) -> Optional[int]:
+    """The lost pgAudit records, or None when there is no count or a count is
+    not a number, which says nothing about what was lost."""
+    if not isinstance(loss, dict):
+        return None
+    total = 0
+    for key in _LOST_RECORDS:
+        count = loss.get(key) or 0
+        if isinstance(count, bool) or not isinstance(count, int):
+            return None
+        total += count
+    return total
+
+
+def _read_meets(burst: Dict[str, Any], start: Any, end: Any) -> bool:
+    """Whether a read's own bounds meet the window."""
+    read_start, read_end = _instant(burst.get("read_start")), _instant(
+        burst.get("read_end")
+    )
+    if None in (read_start, read_end, start, end):
+        return False
+    return read_end >= start and read_start <= end
+
+
+def _gaps(
+    start_text: Any, end_text: Any, reads: Sequence[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """The parts of [start, end] that no read covers, each bounded by the
+    timestamps as they were recorded. The reads are in order of their start."""
+    end = _instant(end_text)
+    cursor, cursor_text = _instant(start_text), start_text
+    gaps = []
+    for read in reads:
+        read_start, read_end = _instant(read["start"]), _instant(read["end"])
+        if read_start is None or read_end is None:
+            continue
+        if cursor >= end or read_start >= end:
+            break
+        if read_start > cursor:
+            gaps.append({"start": cursor_text, "end": read["start"]})
+        if read_end > cursor:
+            cursor, cursor_text = read_end, read["end"]
+    if cursor < end:
+        gaps.append({"start": cursor_text, "end": end_text})
+    return gaps
+
+
+def _instant(text: Any):
+    """A recorded timestamp as an aware datetime, or None. A timestamp with no
+    offset has no known zone, so it is not compared."""
+    instant = parse_window_bound(text)
+    if instant is None or instant.tzinfo is None:
+        return None
+    return instant
+
+
+def _sort_key(text: Any) -> float:
+    instant = _instant(text)
+    return instant.timestamp() if instant is not None else float("inf")
 
 
 def write_bursts(

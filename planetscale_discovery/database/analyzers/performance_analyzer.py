@@ -3,7 +3,7 @@ PostgreSQL Performance Analysis Module
 Analyzes performance metrics, query statistics, and resource utilization.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
 from planetscale_discovery.common.sanitize import redact_sql
@@ -38,6 +38,37 @@ def _redact_statement_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     cases where it does not: utility statements are stored verbatim.
     """
     return [_redact_query_field(dict(row)) for row in rows]
+
+
+# pg_stat_statements 1.8 (PostgreSQL 13) renamed its timing columns. Each
+# report key -> the column names that have carried it, newest first.
+# workload/collect.py's COLUMN_ALIASES takes these pairs from here, so a rename
+# is made in one place for both the report and the workload capture.
+PGSS_TIMING_COLUMNS: Dict[str, Tuple[str, ...]] = {
+    "total_exec_time": ("total_exec_time", "total_time"),
+    "min_exec_time": ("min_exec_time", "min_time"),
+    "max_exec_time": ("max_exec_time", "max_time"),
+    "mean_exec_time": ("mean_exec_time", "mean_time"),
+    "stddev_exec_time": ("stddev_exec_time", "stddev_time"),
+}
+
+
+def _pgss_timing_columns(present: Optional[List[str]]) -> Dict[str, str]:
+    """The select item for each timing column, named by its report key.
+
+    The names are picked from the columns the installed view has, not from the
+    server version. A server upgraded to PostgreSQL 13 keeps the old names
+    until ``ALTER EXTENSION pg_stat_statements UPDATE``. The SQL text holds
+    only names from PGSS_TIMING_COLUMNS, never a name the server reports. When
+    the view has neither name, the newer one is used, so the read fails with
+    the server's own error.
+    """
+    available = set(present or ())
+    items = {}
+    for key, candidates in PGSS_TIMING_COLUMNS.items():
+        column = next((c for c in candidates if c in available), key)
+        items[key] = key if column == key else f"{column} AS {key}"
+    return items
 
 
 def _index_usage(index_stats: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -312,9 +343,16 @@ class PerformanceAnalyzer(DatabaseAnalyzer):
                 # The schema is read with the version. CREATE EXTENSION installs
                 # into public by default, and a role whose search_path is
                 # pg_catalog cannot resolve the view by a bare name, so the
-                # queries below name the schema the catalog reports.
+                # queries below name the schema the catalog reports. The view's
+                # columns are read with it, because the timing columns have two
+                # sets of names.
                 cursor.execute(
-                    "SELECT e.extversion, n.nspname FROM pg_extension e"
+                    "SELECT e.extversion, n.nspname,"
+                    " ARRAY(SELECT a.attname::text FROM pg_attribute a"
+                    " JOIN pg_class c ON c.oid = a.attrelid"
+                    " WHERE c.relnamespace = n.oid"
+                    " AND c.relname = 'pg_stat_statements') AS columns"
+                    " FROM pg_extension e"
                     " JOIN pg_namespace n ON n.oid = e.extnamespace"
                     " WHERE e.extname = 'pg_stat_statements'"
                 )
@@ -328,12 +366,17 @@ class PerformanceAnalyzer(DatabaseAnalyzer):
                 if isinstance(extension_row, dict):
                     extversion = extension_row.get("extversion")
                     schema = extension_row.get("nspname")
+                    columns = extension_row.get("columns")
                 else:
                     extversion, schema = extension_row[0], extension_row[1]
+                    columns = extension_row[2] if len(extension_row) > 2 else None
 
                 pgss = '"{}"."pg_stat_statements"'.format(
                     str(schema).replace('"', '""')
                 )
+                # Each item is aliased to its report key, so ORDER BY names the
+                # key on every version.
+                t = _pgss_timing_columns(columns)
 
                 # Top queries by total time
                 cursor.execute(f"""
@@ -341,11 +384,11 @@ class PerformanceAnalyzer(DatabaseAnalyzer):
                         queryid,
                         query,
                         calls,
-                        total_exec_time,
-                        mean_exec_time,
-                        min_exec_time,
-                        max_exec_time,
-                        stddev_exec_time,
+                        {t['total_exec_time']},
+                        {t['mean_exec_time']},
+                        {t['min_exec_time']},
+                        {t['max_exec_time']},
+                        {t['stddev_exec_time']},
                         rows,
                         100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0) AS hit_percent
                     FROM {pgss}
@@ -360,8 +403,8 @@ class PerformanceAnalyzer(DatabaseAnalyzer):
                         queryid,
                         query,
                         calls,
-                        total_exec_time,
-                        mean_exec_time,
+                        {t['total_exec_time']},
+                        {t['mean_exec_time']},
                         rows,
                         100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0) AS hit_percent
                     FROM {pgss}
@@ -376,11 +419,11 @@ class PerformanceAnalyzer(DatabaseAnalyzer):
                         queryid,
                         query,
                         calls,
-                        total_exec_time,
-                        mean_exec_time,
-                        min_exec_time,
-                        max_exec_time,
-                        stddev_exec_time
+                        {t['total_exec_time']},
+                        {t['mean_exec_time']},
+                        {t['min_exec_time']},
+                        {t['max_exec_time']},
+                        {t['stddev_exec_time']}
                     FROM {pgss}
                     WHERE calls > 5  -- Only consider queries called more than 5 times
                     ORDER BY mean_exec_time DESC
@@ -394,7 +437,7 @@ class PerformanceAnalyzer(DatabaseAnalyzer):
                         queryid,
                         query,
                         calls,
-                        total_exec_time,
+                        {t['total_exec_time']},
                         shared_blks_read,
                         shared_blks_written,
                         shared_blks_dirtied,

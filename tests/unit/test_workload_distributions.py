@@ -256,6 +256,17 @@ class TestInitCheck:
         infos = " ".join(c.args[0] for c in logger.info.call_args_list)
         return status, errors, infos
 
+    def test_init_says_the_top_values_leave_as_hashes_without_a_declaration(self):
+        """Catches an init that does not say column_stats.json carries hashes
+        of every readable column's top values."""
+        status, _, infos = self._run([])
+        assert status == cli_workload.EXIT_OK
+        assert (
+            "column_stats: each collect captures up to 10 of the most common values of "
+            "every column this role can read in pg_stats, each as a SHA-256 hash "
+            "with no salt, except a column whose name suggests a secret."
+        ) in infos
+
     def test_a_declaration_that_resolves_badly_stops_init(self):
         status, errors, _ = self._run([], distributions_by_column=["org_id"])
         assert status == cli_workload.EXIT_USAGE and "org_id" in errors

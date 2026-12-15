@@ -87,6 +87,7 @@ WHERE attrelid = table_oid;
 SELECT * FROM pg_stat_activity;
 
 -- Efficient: Aggregated query stats
+-- Before pg_stat_statements 1.8 (PostgreSQL 13), use total_time
 SELECT query, total_exec_time, calls
 FROM pg_stat_statements
 ORDER BY total_exec_time DESC
@@ -396,6 +397,7 @@ FROM pg_stat_database
 WHERE datname = current_database();
 
 -- Review query statistics if pg_stat_statements enabled
+-- Before pg_stat_statements 1.8 (PostgreSQL 13), use total_time
 SELECT query, calls, total_exec_time
 FROM pg_stat_statements
 WHERE query LIKE '%pg_column_size%'

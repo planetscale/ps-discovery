@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, TextIO
 
 from planetscale_discovery.common.utils import generate_timestamp
 from planetscale_discovery.workload.burst.collector import (
+    SKIP_ALREADY_READ,
     SOURCE_FILE,
     STATUS_DEGRADED,
     STATUS_OK,
@@ -196,9 +197,7 @@ def _collect_file(
             "captured_at_server": started,
             "status": STATUS_DEGRADED,
             "files_read": [],
-            "files_skipped": [
-                {"file": path, "why": "already read by an earlier burst"}
-            ],
+            "files_skipped": [{"file": path, "why": SKIP_ALREADY_READ}],
             "statements": [],
             "sessions": _session_summary([]),
             "warnings": [],

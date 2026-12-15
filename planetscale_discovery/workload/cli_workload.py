@@ -25,6 +25,7 @@ from planetscale_discovery.workload.bundle import (
 )
 from planetscale_discovery.workload.codes import label
 from planetscale_discovery.workload.collect import (
+    MCF_KEPT,
     STATUS_FAILED,
     WorkloadCollector,
     end_transaction,
@@ -64,7 +65,9 @@ SESSION_SETTINGS = (
     ("idle_in_transaction_session_timeout", "30000"),
     ("jit", "off"),
     # Pinned: a role default naming pg_catalog late lets a planted table win.
-    ("search_path", "pg_catalog"),
+    # pg_temp is named last, because a path without it searches it first for
+    # tables, views and types. No space: the options string splits on spaces.
+    ("search_path", "pg_catalog,pg_temp"),
 )
 
 EPILOG = """
@@ -336,7 +339,12 @@ def _connect(config, logger):
     with connection.cursor() as cursor:
         for name, value in settings:
             try:
-                cursor.execute(f"SET {name} = %s", (value,))
+                # set_config parses the value as the options string does. SET
+                # with a bound value quotes it, which makes search_path one
+                # schema named "pg_catalog,pg_temp".
+                cursor.execute(
+                    "SELECT pg_catalog.set_config(%s, %s, false)", (name, str(value))
+                )
             except Exception as e:  # pragma: no cover - pooler dependent
                 logger.warning(f"could not set {name}: {e}")
         # Verified, because in transaction pooling a SET may not persist.
@@ -722,7 +730,16 @@ def _declares_distributions(workload: WorkloadConfig) -> bool:
 
 
 def _check_distributions(connection, schema, config, logger) -> int:
-    """Stop init unless every declared column can be read from pg_stats."""
+    """Say which values leave with the bundle, and stop init unless every
+    declared column can be read from pg_stats."""
+    # column_stats.json always carries them, declared columns or not.
+    logger.info(
+        f"column_stats: each collect captures up to {MCF_KEPT} of the most common values "
+        "of every column this role can read in pg_stats, each as a SHA-256 hash "
+        "with no salt, except a column whose name suggests a secret. A hash does "
+        "not hide a value that is easy to guess, such as a status name or a small "
+        "number."
+    )
     workload = _workload_config(config)
     if not _declares_distributions(workload):
         return EXIT_OK

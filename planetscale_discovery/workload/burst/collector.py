@@ -35,6 +35,11 @@ LOG_SERVER = "ps_discovery_log_server"
 
 CSV_LOG_FILE = re.compile(r"\.csv$", re.I)
 
+# Why a read leaves a file out on purpose. manifest.json counts a file skipped
+# for any other reason as one the read could not read.
+SKIP_NOT_CSV = "not a csv log"
+SKIP_ALREADY_READ = "already read by an earlier burst"
+
 FETCH_SIZE = 2000
 
 
@@ -135,14 +140,12 @@ class BurstCollector(DatabaseAnalyzer):
             self._skipped_after_watermark = 0
             for name, size in files:
                 if not CSV_LOG_FILE.search(name):
-                    result["files_skipped"].append(
-                        {"file": name, "why": "not a csv log"}
-                    )
+                    result["files_skipped"].append({"file": name, "why": SKIP_NOT_CSV})
                     continue
                 # Only an unwatermarked read needs this; a watermark dedupes rows.
                 if name in self.already_read and self._since_instant is None:
                     result["files_skipped"].append(
-                        {"file": name, "why": "already read by an earlier burst"}
+                        {"file": name, "why": SKIP_ALREADY_READ}
                     )
                     continue
                 try:
@@ -182,6 +185,11 @@ class BurstCollector(DatabaseAnalyzer):
             result["window_start"], result["window_end"] = _event_window(
                 statements, result["captured_at_server"], log_timezone
             )
+            # The bounds the rows were filtered to. The statements give only a
+            # first and a last, and a quiet start or end looks the same as a gap.
+            # They come from the clock of the host that runs collect.
+            if self.since is not None and self.until is not None:
+                result["read_start"], result["read_end"] = self.since, self.until
         finally:
             self._cleanup()
         return result
@@ -199,10 +207,12 @@ class BurstCollector(DatabaseAnalyzer):
     def _prepare(self) -> bool:
         # search_path stays pg_catalog, so no query resolves an operator or a
         # function from the work schema. _read_file puts the work schema
-        # first for the one call that needs it.
+        # first for the one call that needs it. pg_temp is named last on both
+        # paths, because a path without it searches it first for tables, views
+        # and types.
         for sql in (
             "SET default_transaction_read_only = off",
-            "SET search_path = pg_catalog",
+            "SET search_path = pg_catalog, pg_temp",
         ):
             if not self._execute(sql):
                 return False
@@ -280,7 +290,7 @@ class BurstCollector(DatabaseAnalyzer):
         # log_fdw creates the table in the first schema on the search path.
         # The work schema is one this run created, and it is there for this
         # call only.
-        if not self._execute(f"SET search_path = {WORK_SCHEMA}"):
+        if not self._execute(f"SET search_path = {WORK_SCHEMA}, pg_temp"):
             raise RuntimeError(f"could not set the work schema to map {name}")
         # Bound parameters make the driver read % as a placeholder, so double it.
         schema = str(self._fdw_schema).replace('"', '""').replace("%", "%%")
@@ -290,7 +300,7 @@ class BurstCollector(DatabaseAnalyzer):
                 (bare, LOG_SERVER, name),
             )
         finally:
-            self._execute("SET search_path = pg_catalog")
+            self._execute("SET search_path = pg_catalog, pg_temp")
         if not created:
             raise RuntimeError(
                 f"could not map {name} to a foreign table; the role needs "

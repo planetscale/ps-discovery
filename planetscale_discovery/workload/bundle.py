@@ -47,7 +47,8 @@ MANIFEST_SCHEMA_VERSION = 3
 
 # column_stats.json is ours, read by the migration tooling rather than the
 # planning tools, so its version moves with this repository.
-COLUMN_STATS_SCHEMA_VERSION = 1
+# 2 added top_value_hashes: the top values, each as its unsalted join hash.
+COLUMN_STATS_SCHEMA_VERSION = 2
 
 # table_activity.json is ours as well, read by the migration tooling.
 # 2 added the size, growth and peak fields.
@@ -120,9 +121,15 @@ def write_bundle(
         columns=merged.get("columns"),
         tables=merged.get("tables"),
     )
-    _write_json(out_dir / "manifest.json", render_manifest(merged, collector_version))
+    _write_json(
+        out_dir / "manifest.json",
+        render_manifest(
+            merged, collector_version, bundle_burst.log_reads(bursts or [], merged)
+        ),
+    )
     columns = render_column_stats(merged, identity)
     _write_json(out_dir / "column_stats.json", columns)
+    hashed_columns = sum(1 for c in columns["columns"] if c.get("top_value_hashes"))
     _write_json(
         out_dir / "table_activity.json", render_table_activity(merged, identity)
     )
@@ -180,6 +187,8 @@ def write_bundle(
         },
         "cardinality": cardinality,
         "distributions": distributions_summary,
+        # How many columns in column_stats.json carry their top values as hashes.
+        "column_stats_hashed": hashed_columns,
         "resets_observed": merged.get("resets_observed"),
         "caveats": _caveats(
             merged,
@@ -294,18 +303,27 @@ def bundle_dir_name(merged: Dict[str, Any]) -> str:
     return f"workload-{capture_id(merged)}"
 
 
-def render_manifest(merged: Dict[str, Any], collector_version: str) -> Dict[str, Any]:
+def render_manifest(
+    merged: Dict[str, Any],
+    collector_version: str,
+    log: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """How the capture was taken, for a consumer that reads the bundle later.
 
     The shape is fixed by that consumer, and holds when the capture happened
     rather than what it found. Anything a reader can get from the files the
     planner reads is not repeated here.
 
+    ``log`` is bundle_burst.log_reads(): how the query log's reads covered the
+    window. No other file records it. Without it, the key is left out, so a
+    reader cannot take its absence for a log that covered nothing.
+
     Timestamps come from the database server, not the host running cron, so a
-    clock difference between the two cannot shift the window.
+    clock difference between the two cannot shift the window. The bounds of a
+    log_fdw read are the exception: they come from the host that ran collect.
     """
     coverage = merged.get("coverage") or {}
-    return {
+    manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "capture_id": capture_id(merged),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -328,6 +346,9 @@ def render_manifest(merged: Dict[str, Any], collector_version: str) -> Dict[str,
         "capped": bool(merged.get("row_cap_reached")),
         "pgss": merged.get("pgss") or {"max": None, "evicted": None},
     }
+    if log is not None:
+        manifest["log"] = log
+    return manifest
 
 
 # A column whose top value moves by more than this between the first and last
@@ -342,8 +363,8 @@ def render_column_stats(merged: Dict[str, Any], identity: str) -> Dict[str, Any]
     a key whose most common value holds 40% of the rows puts 40% of that table
     on one shard however many shards there are, and a row count cannot show it.
 
-    Frequencies only. ``most_common_vals`` and ``histogram_bounds`` hold sampled
-    rows from the customer's tables and never reach this file.
+    The values behind the top frequencies appear only as unsalted join hashes,
+    in ``top_value_hashes``. ``histogram_bounds`` is never read.
     """
     columns = merged.get("columns") or []
     drifted = [
@@ -1054,6 +1075,13 @@ def _caveats(
     return caveats
 
 
+def _and_list(items: Sequence[str]) -> str:
+    """ "a", "a and b", or "a, b and c"."""
+    if len(items) <= 2:
+        return " and ".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
 def _rates(rates: Sequence[float]) -> str:
     return " and ".join(f"{rate:g}" for rate in rates)
 
@@ -1258,6 +1286,17 @@ def _render_readme(summary: Dict[str, Any], out_dir: Path) -> str:
             "whether it landed on ordinary traffic |\n"
         )
 
+    stats_privacy = ""
+    if summary.get("column_stats_hashed"):
+        stats_privacy = f"""**`column_stats.json` holds hashes of values from your data.**
+For {summary['column_stats_hashed']} column(s) with a list of common values in PostgreSQL's statistics, it holds up to {MCF_KEPT} of the most common values, each as a SHA-256 hash with no salt, and how often each occurs.
+A hash hides a value that nobody can guess, such as a UUID. It does not hide a
+value that is easy to guess, such as a status name or a small number: anyone
+with this file can hash each candidate and compare. Treat those hashes as the
+values. A column whose name suggests a secret, such as `api_key` or a name with
+`token` in it, has no hashes.
+
+"""
     dist_privacy = ""
     if distributions.get("taken"):
         listed = "".join(f"- `{name}`\n" for name in distributions["column_names"])
@@ -1284,6 +1323,7 @@ from the statistics PostgreSQL keeps for its query planner. {form}
         name
         for name, taken in (
             ("`burst.csv`", burst_taken),
+            ("`column_stats.json`", summary.get("column_stats_hashed")),
             ("`distributions.json`", distributions.get("taken")),
         )
         if taken
@@ -1291,7 +1331,7 @@ from the statistics PostgreSQL keeps for its query planner. {form}
     no_rows = "It contains no rows from your data."
     if value_files:
         no_rows = (
-            f"Apart from {' and '.join(value_files)}, it contains no values "
+            f"Apart from {_and_list(value_files)}, it contains no values "
             "from your data."
         )
     if burst_taken:
@@ -1312,7 +1352,7 @@ the server logged it. This capture recorded {burst.get('with_values', 0)}
 statement(s) carrying values. Before this archive leaves your organization,
 read `burst.csv` and treat it the way you would treat a database log.
 
-{dist_privacy}No table of yours was read to produce this bundle. {no_rows} Every file
+{stats_privacy}{dist_privacy}No table of yours was read to produce this bundle. {no_rows} Every file
 is readable only by you (mode `0600`), and this directory carries a
 `.gitignore` so it cannot be committed to a repository by accident. Delete
 it once the sharding scheme is planned.
@@ -1332,7 +1372,7 @@ is recorded as:
 The structure is what a sharding scheme is designed from, so the values in your
 queries were removed before anything was written here.
 
-{dist_privacy}No table of yours was read to produce this bundle. {no_rows}
+{stats_privacy}{dist_privacy}No table of yours was read to produce this bundle. {no_rows}
 
 Every file is readable only by you (mode `0600`), and this directory carries a
 `.gitignore` so it cannot be committed to a repository by accident. Delete it
@@ -1377,8 +1417,8 @@ dropped for being small, or sampled.
 | `schema.sql` | your tables, indexes and views, as `CREATE` statements |
 | `plantest_counts.json` | how many rows each table holds, plus NDV and null fraction for the indexed and constrained columns the capture role may `SELECT` |
 | `plantest_counts-card.json` | the same content, under a second name the planning tools look for |
-| `manifest.json` | when this capture ran, and over which intervals |
-| `column_stats.json` | how evenly the values in each column are spread |
+| `manifest.json` | when this capture ran, over which intervals, and how the query log covered them |
+| `column_stats.json` | how evenly the values in each column are spread, and, where PostgreSQL keeps them, the most common values as hashes |
 | `table_activity.json` | how much each table was written and read, and which indexes were used |
 {burst_files}{distributions_files}
 ## Sending it

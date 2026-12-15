@@ -4,15 +4,18 @@ A row count says how big a table is. It cannot say that one value of the
 candidate key holds 40% of the rows, which puts 40% of that table on one shard
 however many shards there are. `pg_stats.most_common_freqs` says exactly that.
 
-Frequencies only. `most_common_vals` and `histogram_bounds` hold sampled rows
-from the customer's tables and never appear here, which is the line these tests
-hold: this file may carry how often values occur, never which values they are.
+`most_common_vals` and `histogram_bounds` hold sampled rows from the customer's
+tables. Neither appears here as written: the values behind the top frequencies
+appear only as unsalted join hashes, and `histogram_bounds` is never read.
 """
 
 import json
 
+import pytest
+
 from planetscale_discovery.workload.bundle import (
     COLUMN_STATS_SCHEMA_VERSION,
+    _and_list,
     render_column_stats,
     write_bundle,
 )
@@ -146,6 +149,66 @@ class TestItIsWrittenToTheBundle:
 
     def test_it_counts_what_it_measured(self, tmp_path):
         assert self._write(tmp_path)["columns_measured"] == 1
+
+
+class TestTopValueHashes:
+    def test_the_last_reading_s_hashes_are_kept_with_its_frequencies(self):
+        """Catches hashes from another reading than top_frequencies, which
+        pairs a value with the wrong share, and hashes dropped in the merge."""
+        first = dict(column("status", top=0.6, entries=2), top_value_hashes=["a" * 64])
+        last = dict(column("status", top=0.8, entries=2), top_value_hashes=["c" * 64])
+        stats = render_column_stats(window([first], [last]), "id")
+        assert stats["columns"][0]["top_frequencies"] == [0.8, 0.001]
+        assert stats["columns"][0].get("top_value_hashes") == ["c" * 64]
+
+    def test_the_file_is_version_2(self, tmp_path):
+        """Catches the field added without the version that announces it."""
+        assert TestItIsWrittenToTheBundle()._write(tmp_path)["schema_version"] == 2
+
+    def _readme(self, tmp_path, hashes):
+        payload = merged([stmt("a")])
+        payload["server"] = SERVER
+        payload["columns"] = [
+            dict(
+                column("status"),
+                top_value_hashes=hashes,
+                first_seen={"top_share": 0.02},
+                top_share=0.02,
+            )
+        ]
+        summary = write_bundle(tmp_path, payload, SCHEMA, "t")
+        return summary, (tmp_path / "README.md").read_text()
+
+    def test_the_readme_names_the_hashes_as_values(self, tmp_path):
+        """Catches a bundle that sends hashes of values while its README says
+        it holds no values."""
+        summary, readme = self._readme(tmp_path, ["c" * 64])
+        assert summary["column_stats_hashed"] == 1
+        assert (
+            "**`column_stats.json` holds hashes of values from your data.**" in readme
+        )
+        assert "Treat those hashes as the" in readme
+        assert (
+            "For 1 column(s) with a list of common values in PostgreSQL's statistics"
+            in readme
+        )
+        assert (
+            "Apart from `column_stats.json`, it contains no values from your data."
+            in readme
+        )
+
+    @pytest.mark.parametrize("hashes", [[], None], ids=["no_common_values", "none"])
+    def test_a_bundle_without_hashes_says_it_holds_no_values(self, tmp_path, hashes):
+        """Catches the README naming hashes that the bundle does not hold."""
+        summary, readme = self._readme(tmp_path, hashes)
+        assert summary["column_stats_hashed"] == 0
+        assert "holds hashes of values" not in readme
+        assert "It contains no rows from your data." in readme
+
+    def test_three_files_are_listed_with_commas(self):
+        """Catches "a and b and c" in the README's list of value files."""
+        assert _and_list(["`a`", "`b`", "`c`"]) == "`a`, `b` and `c`"
+        assert _and_list(["`a`", "`b`"]) == "`a` and `b`"
 
 
 class TestAnEmptyReadingIsNamed:

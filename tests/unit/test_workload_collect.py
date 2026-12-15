@@ -1,6 +1,11 @@
 """Tests for the workload collector, mainly its version-portable column list."""
 
+import hashlib
+import json
 import re
+from unittest.mock import MagicMock
+
+import pytest
 
 from planetscale_discovery.workload.collect import (
     COLUMN_SQL,
@@ -281,3 +286,124 @@ class TestColumnRows:
         assert row["in_index_or_constraint"] is True
         assert row["last_analyze"] == "2026-09-10 01:00:00+00"
         assert row["last_autoanalyze"] is None
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _stats(data_type, values, freqs, name="status"):
+    """One COLUMN_SQL row, with the fields a server returns."""
+    return {
+        "schemaname": "public",
+        "tablename": "orders",
+        "attname": name,
+        "n_distinct": 3.0,
+        "null_frac": 0.0,
+        "correlation": 0.2,
+        "most_common_freqs": freqs,
+        "most_common_vals": values,
+        "data_type": data_type,
+        "row_count": 1000,
+        "last_analyze": None,
+        "last_autoanalyze": "2026-12-01 10:00:00+00",
+        "in_index_or_constraint": False,
+    }
+
+
+class TestTopValuesAreKeptOnlyAsHashes:
+    """column_stats.json carries the values behind the kept frequencies as the
+    join hash that distributions.json uses with hash_values, so a value still
+    joins its traffic in burst.csv. The snapshot never holds a value."""
+
+    def _hashes(self, data_type, values, freqs, name="status"):
+        """The row's hashes, or what went wrong, so each failure is a value."""
+        try:
+            row = WorkloadCollector(MagicMock())._column_row(
+                _stats(data_type, values, freqs, name)
+            )
+        except Exception as e:
+            return f"raised {type(e).__name__}"
+        return row.get("top_value_hashes", "no top_value_hashes field")
+
+    def test_each_value_becomes_its_join_hash_in_frequency_order(self):
+        """Catches a value hashed without its type's canonical form, or out of
+        step with top_frequencies."""
+        assert self._hashes("bigint", ["7", "30"], [0.5, 0.25]) == [
+            _sha("n:7"),
+            _sha("n:30"),
+        ]
+        assert self._hashes("text", ["open", "held"], [0.67, 0.33]) == [
+            _sha("s:open"),
+            _sha("s:held"),
+        ]
+
+    def test_no_value_reaches_the_row(self):
+        """Catches a value kept in the snapshot, which then leaves with the
+        bundle."""
+        row = WorkloadCollector(MagicMock())._column_row(
+            _stats("text", ["ada@example.com"], [0.9])
+        )
+        text = json.dumps(row)
+        assert "ada@example.com" not in text
+        assert "most_common_vals" not in text
+
+    def test_only_the_kept_values_are_hashed(self):
+        """Catches the count check reading the whole frequency list, when the
+        query reads only the values whose frequencies are kept."""
+        values = [str(i) for i in range(10)]
+        assert self._hashes("integer", values, [0.05] * 12) == [
+            _sha(f"n:{i}") for i in range(10)
+        ]
+
+    def test_a_column_with_no_common_values_has_an_empty_list(self):
+        """Catches "no common values" reported as "values not given"."""
+        assert self._hashes("integer", None, None) == []
+
+    @pytest.mark.parametrize(
+        "data_type, values, freqs",
+        [
+            ("timestamp with time zone", ["2026-12-02 10:00:00+00"], [1.0]),
+            ("integer", ["1", "2"], [0.5, 0.3, 0.2]),
+            ("numeric", ["NaN"], [1.0]),
+            ("integer", None, [0.9]),
+            (None, None, [0.9]),
+            ("text", ["a", None], [0.5, 0.3]),
+        ],
+        ids=[
+            "no_canonical_form",
+            "mismatch",
+            "unreadable",
+            "no_values",
+            "citus",
+            "null_value",
+        ],
+    )
+    def test_values_that_cannot_be_hashed_give_none(self, data_type, values, freqs):
+        """Catches a hash of a value the planner's hasher would not give, a
+        hash out of step with the frequencies, and a Citus table's combined
+        row, which carries no values."""
+        assert self._hashes(data_type, values, freqs) is None
+
+    @pytest.mark.parametrize(
+        "name",
+        ["api_key", "password_hash", "reset_token", "session_id", "client_secret"],
+    )
+    def test_a_column_whose_name_suggests_a_secret_gives_none(self, name):
+        """Catches the most common value of a secret column, a repeated secret,
+        sent as an unsalted hash."""
+        assert self._hashes("text", ["s3cr3t"], [0.9], name) is None
+
+    def test_a_key_column_that_is_not_a_secret_keeps_its_hashes(self):
+        """Catches a filter on a bare "key", which would drop tenant_key, a
+        column a sharding scheme needs."""
+        assert self._hashes("bigint", ["7"], [0.9], "tenant_key") == [_sha("n:7")]
+
+    def test_the_query_reads_only_the_kept_values_and_the_type(self):
+        """Catches a read of every common value, or of values with no type to
+        hash them by. Only a server applies the slice, so the SQL is asserted."""
+        assert (
+            "(s.most_common_vals::text::text[])[1:10] AS most_common_vals" in COLUMN_SQL
+        )
+        assert "format_type(a.atttypid, a.atttypmod) AS data_type" in COLUMN_SQL
+        assert "histogram_bounds" not in COLUMN_SQL
