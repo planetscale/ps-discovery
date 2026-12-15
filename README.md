@@ -437,18 +437,22 @@ workload capture also collects the values described below.
 
 **What is collected:** Schema metadata (table names, column types, constraints), database configuration (version, settings, extensions), usage statistics (table sizes, row counts, cache ratios), infrastructure topology (cloud resources, networking), and user/role names.
 
-**What is NOT collected:** Table contents, customer records, application code, or credentials. Passwords are used only for connection and are never stored in output. Literal values from queries are not collected either, unless you turn on `capture_log`.
+**What is NOT collected:** Table contents, customer records, application code, or credentials, apart from the case that **PostgreSQL server settings** describes. Passwords are used only for connection and are never stored in output. Literal values from queries are not collected either, unless you turn on `capture_log`.
 
 **Schema definitions.** Schema metadata includes the text of definitions written into your schema: view, function, procedure, trigger and rule bodies, CHECK constraints, index, policy and partition expressions, each column's and domain's default, each column's generated expression, and each aggregate's initial value. A definition can hold a literal that its author wrote, such as `DEFAULT 'pending'`. None of it is a value read from a row. The migration team needs this text to hand your schema back to you with a sharding design applied.
 
 **Query text.** Where the tool reports a statement — a long-running transaction, or the two sides of a lock — it records the statement with literal values replaced by `$N` placeholders, so `SELECT * FROM orders WHERE email = $1` rather than the address itself. Comments are removed. This captures the shape of a query rather than the data in it. Review the report before sharing it outside your organization.
 
-**A workload capture records values from your data in two files.** The bundle README names each one:
+**PostgreSQL server settings.** The report shows the value of a string setting as `[masked]` when the setting's name contains `password`, `passphrase`, `secret`, `key`, `token` or `conninfo`. A standby's `primary_conninfo`, for example, can hold a replication password. A bool, integer, real or enum setting cannot hold a credential, so `password_encryption` stays readable. The tool masks a setting by its name only. A credential written into another setting, for example a key set in the environment of an `archive_command`, is reported as written. Review those settings before you share the report.
+
+**A workload capture records values from your data in these files.** The bundle README names each one:
 
 - `distributions.json` holds the most common values of each column you declare, and how often each occurs. A sharding scheme needs them, so every workload capture records them. The values come from PostgreSQL's own statistics, and the tool scans no table to get them. By default the values ship as they are, because the migration team must read a value to place it on a shard. `hash_values: true` ships hashes instead, which gives a less exact plan. `init` lists each column before the capture starts.
+- `column_stats.json` holds up to ten of the most common values of every column the capture role can read in PostgreSQL's statistics, each as a SHA-256 hash with no salt, so the migration team can match a value to its traffic. A column whose name suggests a secret, such as `api_key` or a name with `token` in it, has no hashes. A hash hides a value that nobody can guess, such as a UUID. It does not hide a value that is easy to guess, such as a status name or a small number. `init` says so before the capture starts.
 - `burst.csv`, written only when you turn on `capture_log`, holds statement text with its literal values.
+- `histograms.tsv`, on MySQL, holds the histogram of each column you declare, with its values. MySQL builds a histogram only when someone runs `ANALYZE TABLE ... UPDATE HISTOGRAM`, and the tool never runs it. `init` lists each column and gives the command for any column that has no histogram.
 
-Read both files before the archive leaves your organization.
+Read these files before the archive leaves your organization.
 
 All analysis runs locally — no data is sent to external services.
 

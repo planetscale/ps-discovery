@@ -661,7 +661,7 @@ class CockroachSchemaAnalyzer(SchemaAnalyzer):
         for table in tables:
             schema = table["schema_name"]
             name = table["table_name"]
-            # Analyzer connections set search_path=pg_catalog. Always schema-qualify.
+            # Analyzer connections set search_path=pg_catalog, pg_temp. Always schema-qualify.
             qualified = f"{quote_ident(schema)}.{quote_ident(name)}"
             try:
                 with self.connection.cursor() as cursor:

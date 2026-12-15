@@ -152,7 +152,7 @@ class TestTheWorkSchemaIsNeverAdopted:
 
         assert collector._prepare() is True
         calls = collector._sql.execute_calls
-        assert "SET search_path = pg_catalog" in calls
+        assert "SET search_path = pg_catalog, pg_temp" in calls
         assert "SET search_path = ps_discovery_burst" not in calls
 
     def _read(self, create_ok):
@@ -177,9 +177,27 @@ class TestTheWorkSchemaIsNeverAdopted:
         list(collector._read_file("some.csv"))
 
         mapping = next(i for i, s in enumerate(sent) if "create_foreign" in s)
-        assert sent[mapping - 1] == "SET search_path = ps_discovery_burst"
-        assert sent[mapping + 1] == "SET search_path = pg_catalog"
+        assert sent[mapping - 1] == "SET search_path = ps_discovery_burst, pg_temp"
+        assert sent[mapping + 1] == "SET search_path = pg_catalog, pg_temp"
         assert sent.index("column count") > mapping + 1
+
+    def test_every_search_path_names_pg_temp_last(self):
+        """Catches a search_path without pg_temp, which PostgreSQL searches
+        first for tables, views and types, so a temporary object left on a
+        pooled connection outranks the catalog and the work schema."""
+        collector = make_collector()
+        collector._sql = FakeSql(execute_ok=True, one_map=self.PREPARED)
+        assert collector._prepare() is True
+        prepared = collector._sql.execute_calls
+        collector, sent = self._read(create_ok=True)
+        list(collector._read_file("some.csv"))
+
+        paths = [s for s in prepared + sent if s.startswith("SET search_path")]
+        assert paths == [
+            "SET search_path = pg_catalog, pg_temp",
+            "SET search_path = ps_discovery_burst, pg_temp",
+            "SET search_path = pg_catalog, pg_temp",
+        ]
 
     def test_the_search_path_is_restored_when_the_mapping_fails(self):
         """Catches a failed mapping leaving the work schema on the path."""
@@ -188,14 +206,14 @@ class TestTheWorkSchemaIsNeverAdopted:
         with pytest.raises(RuntimeError):
             list(collector._read_file("some.csv"))
 
-        assert sent[-1] == "SET search_path = pg_catalog"
+        assert sent[-1] == "SET search_path = pg_catalog, pg_temp"
 
     def test_a_failed_switch_to_the_work_schema_stops_before_mapping(self):
         """Catches the mapping running against pg_catalog when the switch to
         the work schema failed, which reports a misleading privilege error."""
         collector, sent = self._read(create_ok=True)
         collector._execute = lambda sql, params=None: (
-            sent.append(sql) or sql != "SET search_path = ps_discovery_burst"
+            sent.append(sql) or sql != "SET search_path = ps_discovery_burst, pg_temp"
         )
 
         with pytest.raises(RuntimeError, match="could not set the work schema"):
@@ -396,14 +414,28 @@ def _audit_row(message):
     }
 
 
-def _collect_live_rows(rows, log_type="pgaudit", settings=None, **config):
+LOG_FILES = [{"file_name": "postgresql.csv", "file_size": 12}]
+
+
+def _collect_live_rows(
+    rows,
+    log_type="pgaudit",
+    settings=None,
+    since=None,
+    until=None,
+    files=LOG_FILES,
+    **config,
+):
     """Run collect() through the mocked log_fdw read, with no database."""
     connection = MagicMock()
     cursor = MagicMock()
     cursor.__iter__.return_value = iter(rows)
     connection.cursor.return_value.__enter__.return_value = cursor
     collector = BurstCollector(
-        connection, config={"capture_log_type": log_type, **config}
+        connection,
+        config={"capture_log_type": log_type, **config},
+        since=since,
+        until=until,
     )
     collector._sql = FakeSql(
         execute_ok=True,
@@ -414,9 +446,7 @@ def _collect_live_rows(rows, log_type="pgaudit", settings=None, **config):
             "log_transaction_sample_rate": settings,
         },
         all_map={
-            "list_postgres_log_files": [
-                {"file_name": "postgresql.csv", "file_size": 12}
-            ],
+            "list_postgres_log_files": files,
         },
     )
     return collector.collect()
@@ -491,6 +521,47 @@ class TestTheLiveReadRecordsTheSampleRate:
         result = _collect_live_rows([STATEMENT_ROW], log_type="statement")
         assert result["sample_rate"] is None
         assert result["sample_rate_source"] is None
+
+
+class TestTheLiveReadRecordsItsBounds:
+    """The statements give only a first and a last, and a quiet start or end
+    looks the same as a gap, so the read keeps the bounds it filtered to."""
+
+    def test_the_watch_bounds_are_recorded(self):
+        """Catches a live read stored without the bounds it read."""
+        result = _collect_live_rows(
+            [STATEMENT_ROW],
+            log_type="statement",
+            since="2023-12-31T23:55:00Z",
+            until="2024-01-01T00:05:00Z",
+        )
+
+        assert result["status"] == "ok"
+        bounds = (result.get("read_start"), result.get("read_end"))
+        assert bounds == ("2023-12-31T23:55:00Z", "2024-01-01T00:05:00Z")
+
+    def test_a_read_that_found_no_log_file_records_its_bounds(self):
+        """Catches the bounds kept only for a read that read a file. Without
+        them, a read that read nothing has no bounds, and the manifest cannot
+        report the window it left uncovered."""
+        result = _collect_live_rows(
+            [],
+            log_type="statement",
+            since="2023-12-31T23:55:00Z",
+            until="2024-01-01T00:05:00Z",
+            files=[],
+        )
+
+        assert result["status"] == "degraded"
+        bounds = (result.get("read_start"), result.get("read_end"))
+        assert bounds == ("2023-12-31T23:55:00Z", "2024-01-01T00:05:00Z")
+
+    def test_a_read_with_no_bounds_records_none(self):
+        """Catches bounds made up for a read that filtered nothing."""
+        result = _collect_live_rows([STATEMENT_ROW], log_type="statement")
+
+        assert "read_start" not in result
+        assert "read_end" not in result
 
 
 class TestSampling:

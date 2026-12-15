@@ -1923,7 +1923,7 @@ class CompatDetector:
         for table in self.user_tables():
             schema = table["schema_name"]
             name = table["table_name"]
-            # Analyzer connections set search_path=pg_catalog. Always schema-qualify.
+            # Analyzer connections set search_path=pg_catalog, pg_temp. Always schema-qualify.
             qualified = f"{quote_ident(schema)}.{quote_ident(name)}"
             try:
                 rows = self._fetch(f"SHOW TRIGGERS FROM {qualified}")
