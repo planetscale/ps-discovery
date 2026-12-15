@@ -6,6 +6,7 @@ Analyzes security configuration, users, roles, and permissions.
 from typing import Dict, Any, List
 
 from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
+from planetscale_discovery.common.sanitize import mask_secret_settings
 from planetscale_discovery.database.citus import (
     function_filter,
     namespace_filter,
@@ -237,28 +238,33 @@ class SecurityAnalyzer(DatabaseAnalyzer):
 
                 cursor.execute(
                     """
-                    SELECT name, setting, source, context
+                    SELECT name, setting, source, context, vartype
                     FROM pg_settings
                     WHERE name = ANY(%s)
                 """,
                     (auth_settings,),
                 )
 
-                auth_config = {row["name"]: dict(row) for row in cursor.fetchall()}
+                auth_config = {
+                    row["name"]: row for row in mask_secret_settings(cursor.fetchall())
+                }
 
                 # Get password policies (if passwordcheck extension is loaded)
                 password_policies = {}
                 try:
                     cursor.execute("""
-                        SELECT name, setting
+                        SELECT name, setting, vartype
                         FROM pg_settings
                         WHERE name LIKE 'passwordcheck.%'
                     """)
                     password_policies = {
-                        row["name"]: row["setting"] for row in cursor.fetchall()
+                        row["name"]: row["setting"]
+                        for row in mask_secret_settings(cursor.fetchall())
                     }
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.add_warning(
+                        f"Could not get password policies: {str(e).strip()}"
+                    )
 
                 return {
                     "authentication_settings": auth_config,
@@ -385,7 +391,7 @@ class SecurityAnalyzer(DatabaseAnalyzer):
                 return risks
 
         except Exception as e:
-            self.logger.error(f"Failed to get privilege escalation analysis: {e}")
+            self.add_error("Failed to get privilege escalation analysis", e)
             return []
 
     def _get_default_privileges(self) -> List[Dict[str, Any]]:
@@ -412,7 +418,7 @@ class SecurityAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get default privileges: {e}")
+            self.add_error("Failed to get default privileges", e)
             return []
 
     def _get_row_level_security(self) -> Dict[str, Any]:
@@ -488,14 +494,16 @@ class SecurityAnalyzer(DatabaseAnalyzer):
 
                 cursor.execute(
                     """
-                    SELECT name, setting, source, context
+                    SELECT name, setting, source, context, vartype
                     FROM pg_settings
                     WHERE name = ANY(%s)
                 """,
                     (ssl_settings,),
                 )
 
-                ssl_config = {row["name"]: dict(row) for row in cursor.fetchall()}
+                ssl_config = {
+                    row["name"]: row for row in mask_secret_settings(cursor.fetchall())
+                }
 
                 # Check if SSL is actually being used
                 try:

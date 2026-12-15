@@ -86,10 +86,12 @@ TABLE_RELKINDS = "('r', 'p')"
 #
 # Each command looks up its batch's shards by schema and name through pg_class's
 # (relname, relnamespace) index, so a node's work follows the batch size rather
-# than the number of relations on the node. A view is filtered once in its own
-# CTE: pg_stat_user_tables groups every relation, so a join condition is not
-# pushed into it, and a filter repeated per shard would grow with the square of
-# the batch.
+# than the number of relations on the node. A statistics view is filtered once,
+# in its own CTE, as COLUMN_COMMAND filters pg_stats, because a filter repeated
+# per shard would grow with the square of the batch. A table's counters are read
+# per shard from the functions pg_stat_all_tables is built on, not from the
+# view: it joins all of pg_index, and the planner can choose to read the whole
+# catalog for a small batch.
 _SHARDS = (
     "WITH shard AS MATERIALIZED ("
     " SELECT c.oid, n.nspname, c.relname, c.relkind, c.reltuples"
@@ -101,11 +103,12 @@ _SHARDS = (
     " AND pg_catalog.relation_is_a_known_shard(c.oid))"
 )
 
+# Each counter is the expression pg_stat_all_tables computes for it. An index
+# counter is a sum over the shard's indexes, so it is NULL for a shard without
+# one, as in the view. Before PostgreSQL 14 the view held no partitioned table,
+# so a partitioned shard's counters stay NULL there, as the view left them.
 TABLE_COMMAND = (
-    _SHARDS + ", stat AS MATERIALIZED ("
-    " SELECT * FROM pg_catalog.pg_stat_user_tables"
-    " WHERE relid = ANY (ARRAY(SELECT oid FROM shard)))"
-    " SELECT COALESCE(pg_catalog.json_agg(t), '[]')::text FROM ("
+    _SHARDS + " SELECT COALESCE(pg_catalog.json_agg(t), '[]')::text FROM ("
     " SELECT c.nspname AS schema_name, c.relname, c.relkind::text AS relkind,"
     " c.reltuples,"
     " pg_catalog.pg_relation_size(c.oid) AS table_size_bytes,"
@@ -115,7 +118,34 @@ TABLE_COMMAND = (
     " s.n_live_tup, s.n_dead_tup, s.n_mod_since_analyze,"
     " s.last_vacuum, s.last_autovacuum, s.last_analyze, s.last_autoanalyze,"
     " s.vacuum_count, s.autovacuum_count, s.analyze_count, s.autoanalyze_count"
-    " FROM shard c LEFT JOIN stat s ON s.relid = c.oid"
+    " FROM shard c LEFT JOIN LATERAL ("
+    " SELECT pg_catalog.pg_stat_get_numscans(c.oid) AS seq_scan,"
+    " pg_catalog.pg_stat_get_tuples_returned(c.oid) AS seq_tup_read,"
+    " i.scans AS idx_scan,"
+    " i.fetched + pg_catalog.pg_stat_get_tuples_fetched(c.oid) AS idx_tup_fetch,"
+    " pg_catalog.pg_stat_get_tuples_inserted(c.oid) AS n_tup_ins,"
+    " pg_catalog.pg_stat_get_tuples_updated(c.oid) AS n_tup_upd,"
+    " pg_catalog.pg_stat_get_tuples_deleted(c.oid) AS n_tup_del,"
+    " pg_catalog.pg_stat_get_tuples_hot_updated(c.oid) AS n_tup_hot_upd,"
+    " pg_catalog.pg_stat_get_live_tuples(c.oid) AS n_live_tup,"
+    " pg_catalog.pg_stat_get_dead_tuples(c.oid) AS n_dead_tup,"
+    " pg_catalog.pg_stat_get_mod_since_analyze(c.oid) AS n_mod_since_analyze,"
+    " pg_catalog.pg_stat_get_last_vacuum_time(c.oid) AS last_vacuum,"
+    " pg_catalog.pg_stat_get_last_autovacuum_time(c.oid) AS last_autovacuum,"
+    " pg_catalog.pg_stat_get_last_analyze_time(c.oid) AS last_analyze,"
+    " pg_catalog.pg_stat_get_last_autoanalyze_time(c.oid) AS last_autoanalyze,"
+    " pg_catalog.pg_stat_get_vacuum_count(c.oid) AS vacuum_count,"
+    " pg_catalog.pg_stat_get_autovacuum_count(c.oid) AS autovacuum_count,"
+    " pg_catalog.pg_stat_get_analyze_count(c.oid) AS analyze_count,"
+    " pg_catalog.pg_stat_get_autoanalyze_count(c.oid) AS autoanalyze_count"
+    " FROM (SELECT"
+    " pg_catalog.sum(pg_catalog.pg_stat_get_numscans(x.indexrelid)) AS scans,"
+    " pg_catalog.sum(pg_catalog.pg_stat_get_tuples_fetched(x.indexrelid))"
+    " AS fetched"
+    " FROM pg_catalog.pg_index x WHERE x.indrelid = c.oid) i"
+    " WHERE c.relkind = 'r'"
+    " OR pg_catalog.current_setting('server_version_num')::int >= 140000"
+    ") s ON true"
     ") t"
 )
 

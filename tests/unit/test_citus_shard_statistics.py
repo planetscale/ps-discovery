@@ -898,8 +898,11 @@ class TestRemoteCommands:
         for sql in statements:
             # A CTE the statement defines itself is not a relation it reads.
             ctes = set(re.findall(r"\b(\w+) AS MATERIALIZED \(", sql))
+            # LATERAL is a keyword, not a relation: what follows it is checked.
             for target in re.findall(
-                r"\b(?:FROM|JOIN)\s+(?:ROWS FROM \(\s*)?([^\s(]+\(?)", sql
+                r"\b(?:FROM|JOIN)\s+(?:LATERAL\s+)?(?:ROWS FROM \(\s*)?"
+                r"(?!LATERAL\b)([^\s(]+\(?)",
+                sql,
             ):
                 if target.rstrip(")") in ctes:
                     continue
@@ -934,6 +937,72 @@ class TestRemoteCommands:
         assert "JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid" in command
         assert "AND c.relname = w.relname" in command
         assert "substring(" not in command
+
+    # Each table counter, and the function pg_stat_all_tables reads it from.
+    TABLE_COUNTERS = (
+        "pg_catalog.pg_stat_get_numscans(c.oid) AS seq_scan",
+        "pg_catalog.pg_stat_get_tuples_returned(c.oid) AS seq_tup_read",
+        "pg_catalog.pg_stat_get_tuples_inserted(c.oid) AS n_tup_ins",
+        "pg_catalog.pg_stat_get_tuples_updated(c.oid) AS n_tup_upd",
+        "pg_catalog.pg_stat_get_tuples_deleted(c.oid) AS n_tup_del",
+        "pg_catalog.pg_stat_get_tuples_hot_updated(c.oid) AS n_tup_hot_upd",
+        "pg_catalog.pg_stat_get_live_tuples(c.oid) AS n_live_tup",
+        "pg_catalog.pg_stat_get_dead_tuples(c.oid) AS n_dead_tup",
+        "pg_catalog.pg_stat_get_mod_since_analyze(c.oid) AS n_mod_since_analyze",
+        "pg_catalog.pg_stat_get_last_vacuum_time(c.oid) AS last_vacuum",
+        "pg_catalog.pg_stat_get_last_autovacuum_time(c.oid) AS last_autovacuum",
+        "pg_catalog.pg_stat_get_last_analyze_time(c.oid) AS last_analyze",
+        "pg_catalog.pg_stat_get_last_autoanalyze_time(c.oid) AS last_autoanalyze",
+        "pg_catalog.pg_stat_get_vacuum_count(c.oid) AS vacuum_count",
+        "pg_catalog.pg_stat_get_autovacuum_count(c.oid) AS autovacuum_count",
+        "pg_catalog.pg_stat_get_analyze_count(c.oid) AS analyze_count",
+        "pg_catalog.pg_stat_get_autoanalyze_count(c.oid) AS autoanalyze_count",
+    )
+
+    def test_table_counters_are_read_per_shard_from_the_views_functions(self):
+        """Catches a counter read from another counter's function, or a counter
+        left out of the result, and the counters read from pg_stat_user_tables
+        again, whose join on all of pg_index the planner can turn into a scan of
+        the whole catalog for each batch."""
+        command = citus.TABLE_COMMAND
+        assert "pg_stat_user_tables" not in command
+        assert "pg_stat_all_tables" not in command
+        selected = command.split(" FROM shard c ")[0]
+        for counter in self.TABLE_COUNTERS:
+            assert counter in command
+            assert f"s.{counter.split(' AS ')[1]}" in selected
+
+    def test_index_counters_are_summed_over_the_shards_own_indexes(self):
+        """Catches pg_index read without the lookup by indrelid, which reads
+        every index on the node for each shard, and index counters that are not
+        the view's: a sum over the shard's indexes, NULL for a shard without
+        one, with the heap's fetched tuples added to idx_tup_fetch."""
+        command = citus.TABLE_COMMAND
+        assert (
+            "FROM (SELECT"
+            " pg_catalog.sum(pg_catalog.pg_stat_get_numscans(x.indexrelid)) AS scans,"
+            " pg_catalog.sum(pg_catalog.pg_stat_get_tuples_fetched(x.indexrelid))"
+            " AS fetched"
+            " FROM pg_catalog.pg_index x WHERE x.indrelid = c.oid) i"
+        ) in command
+        assert "i.scans AS idx_scan," in command
+        assert (
+            "i.fetched + pg_catalog.pg_stat_get_tuples_fetched(c.oid) AS idx_tup_fetch,"
+        ) in command
+        assert "COALESCE(i." not in command
+        assert "s.idx_scan, s.idx_tup_fetch," in command.split(" FROM shard c ")[0]
+
+    def test_partitioned_shards_have_no_counters_before_postgres_14(self):
+        """Catches a partitioned shard given counters of 0 on PostgreSQL 12 and
+        13, where pg_stat_all_tables holds no partitioned table and the shard's
+        counters were NULL."""
+        command = citus.TABLE_COMMAND
+        assert " FROM shard c LEFT JOIN LATERAL (" in command
+        assert (
+            ") i WHERE c.relkind = 'r'"
+            " OR pg_catalog.current_setting('server_version_num')::int >= 140000"
+            ") s ON true) t"
+        ) in command
 
     @pytest.mark.parametrize("command", citus.REMOTE_COMMANDS)
     def test_no_command_casts_a_relation_name_to_a_number(self, command):

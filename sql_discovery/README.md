@@ -17,7 +17,7 @@ The `planetscale_discovery.sql` script collects the same key metadata as the CLI
 - Performance statistics
 - Replication status
 - Security and user information
-- Query performance (if pg_stat_statements is available)
+- Query performance counters per statement, without the statement text (if pg_stat_statements is available)
 
 **Important:** This script only collects metadata - no actual customer data is queried. All operations are read-only.
 
@@ -25,12 +25,14 @@ The `planetscale_discovery.sql` script collects the same key metadata as the CLI
 
 ### Minimum PostgreSQL Version
 
-- PostgreSQL 9.5 or later (recommended: 10+)
-- Some features require specific versions (e.g., partitioning requires PostgreSQL 10+)
+- PostgreSQL 10 or later
+- `psql` 10 or later as the client
+
+The script reads views and columns that PostgreSQL 10 added, such as `pg_sequences` and the `_lsn` columns of `pg_stat_replication`, so on PostgreSQL 9.6 and earlier those sections fail. `pg_stat_statements` names its time columns `total_exec_time` and `mean_exec_time` from extension version 1.8 (PostgreSQL 13), and `total_time` and `mean_time` before. The script reads the names the installed view has, so an extension that was not updated after a server upgrade also works.
 
 ### Required Permissions
 
-The script requires minimal read-only permissions. Ideally, run as a user with:
+Run the script as a dedicated low-privilege role. It does not need a superuser or the provider's admin role, and you should not use one: the script reads objects that other roles in the database can create, so the role that runs it should hold no more privileges than it needs. Create the role like this:
 
 ```sql
 -- Create a dedicated discovery user
@@ -46,8 +48,13 @@ GRANT USAGE ON SCHEMA your_schema TO planetscale_discovery;
 -- Grant read access to system catalogs (automatically available to all users)
 -- No additional grants needed for pg_catalog views
 
--- Optional: For pg_stat_statements access
-GRANT pg_read_all_stats TO planetscale_discovery; -- PostgreSQL 10+
+-- Statistics and pg_stat_statements access (PostgreSQL 10+)
+GRANT pg_monitor TO planetscale_discovery;
+-- Or, for the statistics alone:
+-- GRANT pg_read_all_stats TO planetscale_discovery;
+
+-- If pg_stat_statements is installed in a schema other than public
+GRANT USAGE ON SCHEMA its_schema TO planetscale_discovery;
 ```
 
 **Note:** Most system catalog queries work without elevated privileges. Some advanced features (like `pg_stat_statements` or replication views) may require additional permissions depending on your PostgreSQL configuration.
@@ -56,13 +63,18 @@ GRANT pg_read_all_stats TO planetscale_discovery; -- PostgreSQL 10+
 
 This script works with managed PostgreSQL services:
 
-- **AWS RDS/Aurora PostgreSQL**: Works with standard RDS permissions
-- **GCP Cloud SQL/AlloyDB**: Works with standard CloudSQL permissions
-- **Azure Database for PostgreSQL**: Works with standard Azure permissions
-- **Supabase**: Works with the `postgres` superuser
-- **Heroku Postgres**: Works with standard Heroku permissions
-- **Neon**: Works with the project's default `neondb_owner` role
-- **Self-hosted PostgreSQL**: Works with any user that has database read access
+- **AWS RDS/Aurora PostgreSQL**
+- **GCP Cloud SQL/AlloyDB**
+- **Azure Database for PostgreSQL**
+- **Supabase**
+- **Heroku Postgres**
+- **Neon**
+- **Render Postgres**
+- **Self-hosted PostgreSQL**
+
+On each of them, use the dedicated role above rather than an admin role such as `postgres` on Supabase, `neondb_owner` on Neon, or the default user that Render creates with the database. Create the role with the admin role, then run the script as the new role.
+
+Connect directly or through a session-mode pooler. A transaction-mode pooler can send each statement to a different server connection, so the session settings the script makes first would not apply to the queries that follow.
 
 Some replication and advanced statistics views may not be accessible on managed services - the script handles this gracefully.
 
@@ -155,7 +167,7 @@ The script generates a comprehensive text report with clearly labeled sections:
 ```
 ==================================================================================
 PlanetScale PostgreSQL Discovery Analysis
-Generated at: 2024-01-15 10:30:00
+Generated at: 2024-01-15 10:30:00 UTC
 ==================================================================================
 
 ==================================================================================
@@ -209,7 +221,7 @@ The output size varies based on your database:
 - **Medium database** (50-500 tables): 200 KB - 2 MB
 - **Large database** (500+ tables): 2 MB - 20 MB+
 
-The script limits detailed column information to the 20 largest tables to keep output manageable.
+The script limits detailed column information to the 500 largest tables to keep output manageable.
 
 ## Troubleshooting
 
@@ -225,13 +237,13 @@ These are gracefully handled - the sections that succeed provide sufficient info
 
 ### pg_stat_statements Not Available
 
-If you see:
+If the extension isn't installed, the script prints:
 
 ```
-ERROR: relation "pg_stat_statements" does not exist
+Skipped: pg_stat_statements is not installed in this database
 ```
 
-This is expected if the extension isn't installed. The script continues with other sections.
+This is expected. The other sections are not affected.
 
 ### Connection Issues
 
@@ -250,16 +262,14 @@ psql "host=your-hostname sslmode=require" -c "SELECT version();"
 
 ### Timeout Issues
 
-For very large databases, some queries may timeout:
+The script stops any single query after 5 minutes, and gives up on a query that waits more than 5 seconds for a lock. Either one prints an error for that query, and the script continues with the next one. A failed query leaves its whole section empty, not only the row for the table that timed out:
 
-```bash
-# Increase statement timeout
-psql -h your-hostname \
-     -U your-username \
-     -d your-database \
-     -c "SET statement_timeout = '5min';" \
-     -f planetscale_discovery.sql
 ```
+ERROR:  canceling statement due to statement timeout
+ERROR:  canceling statement due to lock timeout
+```
+
+For a very large database, raise the limit by editing the `SET statement_timeout` line at the top of the script. A lock timeout means another session held a lock on a table, for example during DDL. Run the script again later.
 
 ### Character Encoding Issues
 
@@ -285,6 +295,7 @@ psql --set client_encoding=UTF8 \
 - ❌ Application code or business logic
 - ❌ Personal Identifiable Information (PII)
 - ❌ Connection strings with passwords
+- ❌ Statement text from `pg_stat_activity` or `pg_stat_statements`. Statement text can hold literal values, for example the password in `CREATE ROLE ... PASSWORD`, so the script leaves it out. It reports a `pg_stat_statements` entry by its `queryid` and counters, and a running statement by the `pid` of its session
 
 ### What the Script DOES Collect
 
@@ -292,7 +303,7 @@ psql --set client_encoding=UTF8 \
 - ✅ Data types and constraints
 - ✅ Index definitions
 - ✅ Function and trigger code (if present)
-- ✅ Configuration parameter names and values
+- ✅ Configuration parameter names and values. The value of a string setting whose name contains `password`, `passphrase`, `secret`, `key`, `token` or `conninfo` shows as `[masked]`, because a standby's `primary_conninfo` can hold a replication password. The script masks a setting by its name only. A credential written into another setting, such as the environment of an `archive_command`, is shown as written
 - ✅ User/role names (not passwords)
 - ✅ Database sizes and statistics
 
@@ -300,11 +311,12 @@ psql --set client_encoding=UTF8 \
 
 Yes, this script is safe to run in production:
 
-- All queries are read-only (`SELECT` statements only)
+- Apart from the session settings at the top, all queries are read-only (`SELECT` statements only), and the session is set to read-only before the first query
 - No data modification (`INSERT`, `UPDATE`, `DELETE`, `DROP`, etc.)
 - No schema changes (`CREATE`, `ALTER`, etc.)
 - Minimal performance impact (reads from system catalogs)
-- Does not hold locks or block operations
+- Size functions take a brief `ACCESS SHARE` lock on each table. The script waits at most 5 seconds for one and stops any query after 5 minutes
+- It pins `search_path` to `pg_catalog`, with `pg_temp` last, and reads `pg_stat_statements` from the extension's own schema, so a function, operator or view that another role created in a schema such as `public` is never run. A temporary table that an earlier client left on a pooled connection cannot hide a catalog view either, because `pg_catalog` is searched first
 
 However, as a best practice:
 

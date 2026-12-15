@@ -140,8 +140,9 @@ These run only when the database has the Citus extension. See
 
 **What they do:**
 - Read the `pg_dist_*` metadata tables on the coordinator
-- Read `pg_class`, `pg_stats`, `pg_stat_user_tables` and `pg_stat_user_indexes`
-  for the shard placements on every node, through `run_command_on_all_nodes()`
+- Read `pg_class`, `pg_index`, `pg_stats`, `pg_stat_user_indexes` and the table
+  statistics functions (`pg_stat_get_*()`) for the shard placements on every
+  node, through `run_command_on_all_nodes()`
 - Read the database size on every node
 
 **Performance characteristics:**

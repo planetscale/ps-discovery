@@ -2,9 +2,17 @@
 Unit tests for PostgreSQL Security Analyzer
 """
 
+import json
+
 import pytest
 from unittest.mock import MagicMock, patch
 from planetscale_discovery.database.analyzers.security_analyzer import SecurityAnalyzer
+from tests.fixtures.database_responses import (
+    PG_SETTINGS_ROWS,
+    PG_SETTINGS_SECRETS,
+    FakeConnection,
+    pg_settings_responder,
+)
 
 # --- Fixture data ---
 
@@ -129,12 +137,14 @@ AUTH_SETTINGS_RESPONSE = [
         "setting": "scram-sha-256",
         "source": "configuration file",
         "context": "user",
+        "vartype": "enum",
     },
     {
         "name": "ssl",
         "setting": "on",
         "source": "configuration file",
         "context": "sighup",
+        "vartype": "bool",
     },
 ]
 
@@ -444,7 +454,11 @@ class TestSecurityAnalyzer:
         cursor_mock.fetchall.side_effect = [
             AUTH_SETTINGS_RESPONSE,
             [
-                {"name": "passwordcheck.min_length", "setting": "12"},
+                {
+                    "name": "passwordcheck.min_length",
+                    "setting": "12",
+                    "vartype": "integer",
+                },
             ],
         ]
 
@@ -873,3 +887,47 @@ class TestCitusExclusions:
         """Catches a Citus predicate in this analyzer's SQL on a server without Citus."""
         for sql in self.statements(False):
             assert "citus" not in sql
+
+
+class TestSecretSettingsAreMasked:
+    """A setting whose name suggests a secret is masked in the
+    authentication and SSL sections."""
+
+    @pytest.fixture
+    def analyzer(self):
+        connection = FakeConnection(
+            [("FROM pg_settings", pg_settings_responder(PG_SETTINGS_ROWS))]
+        )
+        return SecurityAnalyzer(connection)
+
+    def test_authentication_settings_mask_key_files_and_keep_enum_values(
+        self, analyzer
+    ):
+        """Catches authentication settings printing a setting named for a key,
+        or masking password_encryption because vartype was not selected."""
+        result = analyzer._get_authentication_config()["authentication_settings"]
+
+        assert result["ssl_key_file"]["setting"] == "[masked]"
+        assert result["krb_server_keyfile"]["setting"] == "[masked]"
+        assert result["password_encryption"]["setting"] == "md5"
+
+    def test_password_policies_mask_a_string_and_keep_a_length(self, analyzer):
+        """Catches a passwordcheck string setting printed, or the integer
+        length masked because vartype was not selected."""
+        result = analyzer._get_authentication_config()["password_policies"]
+
+        assert result == {
+            "passwordcheck.min_password_length": "8",
+            "passwordcheck.pepper": "[masked]",
+        }
+
+    def test_ssl_configuration_masks_the_passphrase_command(self, analyzer):
+        """Catches ssl_passphrase_command printing the passphrase, or the
+        bool beside it masked because vartype was not selected."""
+        result = analyzer._get_ssl_configuration()["ssl_configuration"]
+
+        assert result["ssl_passphrase_command"]["setting"] == "[masked]"
+        assert result["ssl_passphrase_command_supports_reload"]["setting"] == "off"
+        assert result["ssl_key_file"]["setting"] == "[masked]"
+        for secret in PG_SETTINGS_SECRETS:
+            assert secret not in json.dumps(result)

@@ -464,7 +464,7 @@ class PerformanceAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get table statistics: {e}")
+            self.add_error("Failed to get table statistics", e)
             return []
 
     def _get_index_usage(self) -> List[Dict[str, Any]]:
@@ -528,7 +528,7 @@ class PerformanceAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get database activity: {e}")
+            self.add_error("Failed to get database activity", e)
             return []
 
     def _get_resource_utilization(self) -> Dict[str, Any]:
@@ -727,7 +727,7 @@ class PerformanceAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get wait events: {e}")
+            self.add_error("Failed to get wait events", e)
             return []
 
     def _get_replication_lag(self) -> Dict[str, Any]:
