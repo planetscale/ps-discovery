@@ -1,0 +1,14 @@
+# The tools that the release workflow's build-dist job builds the sdist and the
+# wheel with, before publish-pypi uploads them to PyPI. Source file for uv pip
+# compile. Output: build-lock.txt
+#
+# The job installs them with --require-hashes and builds with --no-isolation,
+# so nothing it builds with is fetched by version range. setuptools and wheel
+# are [build-system].requires in pyproject.toml. A package added there must be
+# added here and the lock regenerated. The lock is for Python 3.11, the Python
+# the job sets up, so change both together. To regenerate:
+#   uv pip compile requirements/build.in -o requirements/build-lock.txt --python-version 3.11 --python-platform linux --generate-hashes --no-header --upgrade
+#
+build>=1.6.1
+setuptools>=45
+wheel
