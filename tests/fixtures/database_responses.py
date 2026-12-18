@@ -152,6 +152,233 @@ POSTGRES_SETTINGS_RESPONSE = [
 ]
 
 #
+# pg_settings rows that can hold a secret, and rows that must stay readable.
+# Copied from PostgreSQL 18, started with primary_conninfo and
+# ssl_passphrase_command on its command line. primary_conninfo is copied from
+# PostgreSQL 12, where it needs a restart. password_encryption is set to md5 in
+# the configuration file, as some managed services do.
+#
+
+
+def _setting(name, setting, vartype, **fields):
+    row = {
+        "name": name,
+        "setting": setting,
+        "unit": None,
+        "category": "Customized Options",
+        "short_desc": "",
+        "extra_desc": None,
+        "context": "sighup",
+        "vartype": vartype,
+        "source": "default",
+        "min_val": None,
+        "max_val": None,
+        "enumvals": None,
+        "boot_val": setting,
+        "reset_val": setting,
+        "sourcefile": None,
+        "sourceline": None,
+        "pending_restart": False,
+    }
+    row.update(fields)
+    return row
+
+
+STANDBY_CONNINFO = "host=primary.internal user=replicator password=standby-s3cret"
+
+PG_SETTINGS_ROWS = [
+    _setting(
+        "primary_conninfo",
+        STANDBY_CONNINFO,
+        "string",
+        category="Replication / Standby Servers",
+        short_desc="Sets the connection string to be used to connect to the sending server.",
+        context="postmaster",
+        source="command line",
+        boot_val="",
+    ),
+    _setting(
+        "ssl_passphrase_command",
+        "echo pass-s3cret",
+        "string",
+        category="Connections and Authentication / SSL",
+        short_desc="Command to obtain passphrases for SSL.",
+        extra_desc="An empty string means use the built-in prompting mechanism.",
+        source="command line",
+        boot_val="",
+    ),
+    _setting(
+        "ssl_passphrase_command_supports_reload",
+        "off",
+        "bool",
+        category="Connections and Authentication / SSL",
+        short_desc='Controls whether "ssl_passphrase_command" is called during server reload.',
+    ),
+    _setting(
+        "ssl_key_file",
+        "server.key",
+        "string",
+        category="Connections and Authentication / SSL",
+        short_desc="Location of the SSL server private key file.",
+    ),
+    _setting(
+        "krb_server_keyfile",
+        "FILE:/etc/postgresql-common/krb5.keytab",
+        "string",
+        category="Connections and Authentication / Authentication",
+        short_desc="Sets the location of the Kerberos server key file.",
+    ),
+    _setting(
+        "password_encryption",
+        "md5",
+        "enum",
+        category="Connections and Authentication / Authentication",
+        short_desc="Chooses the algorithm for encrypting passwords.",
+        context="user",
+        source="configuration file",
+        enumvals=["md5", "scram-sha-256"],
+        boot_val="scram-sha-256",
+        sourcefile="/var/lib/postgresql/18/docker/postgresql.conf",
+        sourceline=96,
+    ),
+    _setting(
+        "max_connections",
+        "100",
+        "integer",
+        category="Connections and Authentication / Connection Settings",
+        short_desc="Sets the maximum number of concurrent connections.",
+        context="postmaster",
+        source="configuration file",
+        min_val="1",
+        max_val="262143",
+        sourcefile="/var/lib/postgresql/18/docker/postgresql.conf",
+        sourceline=65,
+    ),
+    _setting(
+        "archive_command",
+        "(disabled)",
+        "string",
+        category="Write-Ahead Log / Archiving",
+        short_desc="Sets the shell command that will be called to archive a WAL file.",
+        extra_desc='An empty string means use "archive_library".',
+        source="configuration file",
+        boot_val="",
+        reset_val="wal-g wal-push %p",
+        sourcefile="/var/lib/postgresql/18/docker/postgresql.auto.conf",
+        sourceline=3,
+    ),
+    _setting(
+        "md5_password_warnings",
+        "off",
+        "bool",
+        category="Connections and Authentication / Authentication",
+        short_desc="Enables deprecation warnings for MD5 passwords.",
+        context="user",
+        source="session",
+        boot_val="on",
+        reset_val="on",
+    ),
+    _setting(
+        "auto_explain.log_format",
+        "json",
+        "enum",
+        short_desc="EXPLAIN format to be used for plan logging.",
+        context="superuser",
+        source="session",
+        enumvals=["text", "xml", "json", "yaml"],
+        boot_val="text",
+        reset_val="text",
+    ),
+    # No extension in PostgreSQL's contrib defines a string setting with a
+    # secret's name, so these two stand for one that does.
+    _setting(
+        "myext.api_token",
+        "tok-s3cret",
+        "string",
+        short_desc="Token for the external API.",
+        context="user",
+        source="session",
+        boot_val="",
+        reset_val="",
+    ),
+    _setting(
+        "passwordcheck.pepper",
+        "pepper-s3cret",
+        "string",
+        short_desc="Secret added to each password before it is checked.",
+        context="superuser",
+        source="configuration file",
+        boot_val="",
+        reset_val="pepper-s3cret",
+    ),
+    _setting(
+        "passwordcheck.min_password_length",
+        "8",
+        "integer",
+        unit="B",
+        short_desc="Minimum allowed password length.",
+        context="superuser",
+        min_val="0",
+        max_val="2147483647",
+    ),
+]
+
+# The text of each secret above. None of it may reach a result.
+PG_SETTINGS_SECRETS = ("standby-s3cret", "pass-s3cret", "tok-s3cret", "pepper-s3cret")
+
+
+def pg_settings_responder(rows):
+    """Answer a pg_settings query from rows, as the server would.
+
+    It applies the WHERE clause the analyzers use, with the names the code
+    bound, and returns only the columns the query selects, so a column the code
+    leaves out is absent from the result.
+    """
+
+    def respond(sql, params):
+        text = " ".join(sql.split())
+        select, rest = re.match(r"SELECT (.*?) FROM pg_settings(.*)", text).groups()
+        columns = [_settings_column(item.strip()) for item in select.split(",")]
+        return [
+            {alias: value(row) for alias, value in columns}
+            for row in rows
+            if _settings_where(row, rest, params)
+        ]
+
+    return respond
+
+
+def _settings_column(item):
+    words = item.split()
+    alias = words[-1]
+    if words[0].upper() == "NULL":
+        return alias, lambda row: None
+    if words[0].lower() == "false":
+        return alias, lambda row: False
+    return alias, lambda row: row[alias]
+
+
+def _settings_where(row, where, params):
+    if "name IN (" in where:
+        return row["name"] in params
+    if "name = ANY(" in where:
+        return row["name"] in params[0]
+    if "name LIKE 'passwordcheck.%'" in where:
+        return row["name"].startswith("passwordcheck.")
+    if "source = 'session'" in where:
+        return row["source"] == "session"
+    if "setting != boot_val OR source != 'default'" in where:
+        return row["setting"] != row["boot_val"] or row["source"] != "default"
+    if "source != 'default'" in where:
+        return row["source"] != "default"
+    if "context = 'postmaster' OR pending_restart = true" in where:
+        return row["context"] == "postmaster" or row["pending_restart"]
+    if "WHERE" not in where:
+        return True
+    raise AssertionError(f"pg_settings_responder has no rule for: {where}")
+
+
+#
 # Citus. The shapes and values are copied from a test cluster (Citus 14.1 on
 # PostgreSQL 18: one coordinator and two workers, pgbench schema), reduced to
 # two shards of one distributed table and one reference table.

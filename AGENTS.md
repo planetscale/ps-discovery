@@ -196,6 +196,12 @@ statistics, infrastructure topology, and user and role names.
 password is used for the connection and is never written to the output. Literal
 values from queries are not collected either, unless you turn on `capture_log`.
 
+A PostgreSQL string setting whose name contains `password`, `passphrase`,
+`secret`, `key`, `token` or `conninfo` is reported as `[masked]`. A standby's
+`primary_conninfo`, for example, can hold a replication password. The tool
+masks a setting by its name only, so a credential written into another setting,
+such as the environment of an `archive_command`, is reported as written.
+
 Schema metadata includes the text of definitions written into the schema: view,
 function, procedure, trigger and rule bodies, CHECK constraints, index, policy
 and partition expressions, each column's and domain's default, each column's

@@ -3,7 +3,7 @@ PostgreSQL Schema Analysis Module
 Analyzes database structure, schemas, tables, and database objects.
 """
 
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
 from planetscale_discovery.database.citus import (
@@ -252,7 +252,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 "pg_toast_temp_count": int(row["pg_toast_temp_count"]),
             }
         except Exception as e:
-            self.logger.warning(f"Could not count temp schemas: {e}")
+            self.add_error("Failed to count temp schemas", e)
             return {"pg_temp_count": 0, "pg_toast_temp_count": 0}
 
     def _get_database_catalog(self) -> List[Dict[str, Any]]:
@@ -289,6 +289,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 rows = list(cursor.fetchall())
 
             databases = []
+            unread_settings = []
             for row in rows:
                 db_info = dict(row)
 
@@ -313,13 +314,15 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                     self.logger.warning(
                         f"Could not get settings for database {db_info['database_name']}: {e}"
                     )
+                    unread_settings.append((db_info["database_name"], e))
 
                 databases.append(db_info)
 
+            self.add_partial_read_warning("settings", "database(s)", unread_settings)
             return databases
 
         except Exception as e:
-            self.logger.error(f"Failed to get database catalog: {e}")
+            self.add_error("Failed to get database catalog", e)
             return []
 
     def _get_schema_inventory(self) -> List[Dict[str, Any]]:
@@ -365,6 +368,8 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 )
 
             schemas = []
+            unread_privileges = []
+            unread_counts = []
             for idx, row in enumerate(rows):
                 if schema_count > 100 and idx > 0 and idx % 100 == 0:
                     self.logger.info(f"Schema inventory progress: {idx}/{schema_count}")
@@ -420,6 +425,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                     self.logger.warning(
                         f"Could not get privileges for schema {schema_info['schema_name']}: {e}"
                     )
+                    unread_privileges.append((schema_info["schema_name"], e))
 
                 # Get object counts in schema
                 try:
@@ -445,13 +451,16 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                     self.logger.warning(
                         f"Could not get object counts for schema {schema_info['schema_name']}: {e}"
                     )
+                    unread_counts.append((schema_info["schema_name"], e))
 
                 schemas.append(schema_info)
 
+            self.add_partial_read_warning("privileges", "schema(s)", unread_privileges)
+            self.add_partial_read_warning("object counts", "schema(s)", unread_counts)
             return schemas
 
         except Exception as e:
-            self.logger.error(f"Failed to get schema inventory: {e}")
+            self.add_error("Failed to get schema inventory", e)
             return []
 
     def _get_table_analysis(self) -> List[Dict[str, Any]]:
@@ -506,6 +515,12 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 rows = list(cursor.fetchall())
 
             tables = []
+            unread: Dict[str, List[Tuple[str, Exception]]] = {
+                "columns": [],
+                "statistics": [],
+                "parent table": [],
+                "partition key": [],
+            }
             for row in rows:
                 table_info = dict(row)
 
@@ -578,6 +593,9 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                     self.logger.warning(
                         f"Could not get columns for table {table_info['table_name']}: {e}"
                     )
+                    unread["columns"].append(
+                        (f"{table_info['schema_name']}.{table_info['table_name']}", e)
+                    )
 
                 # Get table statistics
                 try:
@@ -604,6 +622,9 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                     table_info["statistics"] = []
                     self.logger.warning(
                         f"Could not get statistics for table {table_info['table_name']}: {e}"
+                    )
+                    unread["statistics"].append(
+                        (f"{table_info['schema_name']}.{table_info['table_name']}", e)
                     )
 
                 # Check if table is a partition (PostgreSQL 10+)
@@ -632,6 +653,12 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                         self.logger.warning(
                             f"Could not get parent table info for partition {table_info['table_name']}: {e}"
                         )
+                        unread["parent table"].append(
+                            (
+                                f"{table_info['schema_name']}.{table_info['table_name']}",
+                                e,
+                            )
+                        )
 
                 # Check if table is partitioned (PostgreSQL 10+)
                 if has_declarative_partitioning and table_info["table_type"] == "p":
@@ -658,13 +685,21 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                         self.logger.warning(
                             f"Could not get partition info for table {table_info['table_name']}: {e}"
                         )
+                        unread["partition key"].append(
+                            (
+                                f"{table_info['schema_name']}.{table_info['table_name']}",
+                                e,
+                            )
+                        )
 
                 tables.append(table_info)
 
+            for read, failures in unread.items():
+                self.add_partial_read_warning(read, "table(s)", failures)
             return tables
 
         except Exception as e:
-            self.logger.error(f"Failed to get table analysis: {e}")
+            self.add_error("Failed to get table analysis", e)
             return []
 
     def _get_index_analysis(self) -> List[Dict[str, Any]]:
@@ -706,6 +741,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 rows = list(cursor.fetchall())
 
             indexes = []
+            unread_usage = []
             for row in rows:
                 index_info = dict(row)
 
@@ -732,13 +768,17 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                     self.logger.warning(
                         f"Could not get usage stats for index {index_info['index_name']}: {e}"
                     )
+                    unread_usage.append(
+                        (f"{index_info['schema_name']}.{index_info['index_name']}", e)
+                    )
 
                 indexes.append(index_info)
 
+            self.add_partial_read_warning("usage stats", "index(es)", unread_usage)
             return indexes
 
         except Exception as e:
-            self.logger.error(f"Failed to get index analysis: {e}")
+            self.add_error("Failed to get index analysis", e)
             return []
 
     def _get_constraint_analysis(self) -> List[Dict[str, Any]]:
@@ -776,7 +816,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get constraint analysis: {e}")
+            self.add_error("Failed to get constraint analysis", e)
             return []
 
     def _get_function_analysis(self) -> List[Dict[str, Any]]:
@@ -826,7 +866,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get function analysis: {e}")
+            self.add_error("Failed to get function analysis", e)
             return []
 
     def _get_operator_analysis(self) -> List[Dict[str, Any]]:
@@ -1148,7 +1188,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get trigger analysis: {e}")
+            self.add_error("Failed to get trigger analysis", e)
             return []
 
     def _get_view_analysis(self) -> List[Dict[str, Any]]:
@@ -1190,7 +1230,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get view analysis: {e}")
+            self.add_error("Failed to get view analysis", e)
             return []
 
     def _get_sequence_analysis(self) -> List[Dict[str, Any]]:
@@ -1219,7 +1259,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get sequence analysis: {e}")
+            self.add_error("Failed to get sequence analysis", e)
             return []
 
     def _get_partition_analysis(self) -> List[Dict[str, Any]]:
@@ -1259,7 +1299,7 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get partition analysis: {e}")
+            self.add_error("Failed to get partition analysis", e)
             return []
 
     def _get_inheritance_analysis(self) -> List[Dict[str, Any]]:
@@ -1298,5 +1338,5 @@ class SchemaAnalyzer(DatabaseAnalyzer):
                 return [dict(row) for row in cursor.fetchall()]
 
         except Exception as e:
-            self.logger.error(f"Failed to get inheritance analysis: {e}")
+            self.add_error("Failed to get inheritance analysis", e)
             return []

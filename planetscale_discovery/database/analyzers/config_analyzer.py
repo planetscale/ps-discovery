@@ -6,6 +6,7 @@ Analyzes PostgreSQL server configuration, runtime settings, and version informat
 from typing import Dict, Any, List
 
 from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
+from planetscale_discovery.common.sanitize import mask_secret_settings
 
 
 class ConfigAnalyzer(DatabaseAnalyzer):
@@ -85,7 +86,7 @@ class ConfigAnalyzer(DatabaseAnalyzer):
                         row["name"]: row["setting"] for row in cursor.fetchall()
                     }
                 except Exception as e:
-                    self.logger.warning(f"Could not get compile info: {e}")
+                    self.add_warning(f"Could not get compile info: {str(e).strip()}")
 
                 return {
                     "version_string": version_string,
@@ -136,10 +137,10 @@ class ConfigAnalyzer(DatabaseAnalyzer):
                     ORDER BY category, name
                 """)
 
-                return [dict(row) for row in cursor.fetchall()]
+                return mask_secret_settings(cursor.fetchall())
 
         except Exception as e:
-            self.logger.error(f"Failed to get server settings: {e}")
+            self.add_error("Failed to get server settings", e)
             return []
 
     def _get_runtime_settings(self) -> Dict[str, Any]:
@@ -155,20 +156,23 @@ class ConfigAnalyzer(DatabaseAnalyzer):
                         source,
                         sourcefile,
                         sourceline,
-                        context
+                        context,
+                        vartype
                     FROM pg_settings
                     WHERE setting != boot_val OR source != 'default'
                     ORDER BY name
                 """)
 
-                runtime_changes = [dict(row) for row in cursor.fetchall()]
+                runtime_changes = mask_secret_settings(cursor.fetchall())
 
                 # Get session-level settings
                 cursor.execute(
-                    "SELECT name, setting FROM pg_settings WHERE source = 'session'"
+                    "SELECT name, setting, vartype FROM pg_settings"
+                    " WHERE source = 'session'"
                 )
                 session_settings = {
-                    row["name"]: row["setting"] for row in cursor.fetchall()
+                    row["name"]: row["setting"]
+                    for row in mask_secret_settings(cursor.fetchall())
                 }
 
                 return {
@@ -192,7 +196,8 @@ class ConfigAnalyzer(DatabaseAnalyzer):
                         unit,
                         source,
                         sourcefile,
-                        sourceline
+                        sourceline,
+                        vartype
                     FROM pg_settings
                     WHERE source != 'default'
                     ORDER BY name
@@ -216,7 +221,8 @@ class ConfigAnalyzer(DatabaseAnalyzer):
                             unit,
                             source,
                             NULL as sourcefile,
-                            sourceline
+                            sourceline,
+                            vartype
                         FROM pg_settings
                         WHERE source != 'default'
                         ORDER BY name
@@ -237,10 +243,10 @@ class ConfigAnalyzer(DatabaseAnalyzer):
                             row_dict["sourcefile"] = None
                     results.append(row_dict)
 
-                return results
+                return mask_secret_settings(results)
 
         except Exception as e:
-            self.logger.error(f"Failed to get modified settings: {e}")
+            self.add_error("Failed to get modified settings", e)
             return []
 
     def _get_restart_required_settings(self) -> List[Dict[str, Any]]:
@@ -275,10 +281,10 @@ class ConfigAnalyzer(DatabaseAnalyzer):
                         ORDER BY name
                     """)
 
-                return [dict(row) for row in cursor.fetchall()]
+                return mask_secret_settings(cursor.fetchall())
 
         except Exception as e:
-            self.logger.error(f"Failed to get restart-required settings: {e}")
+            self.add_error("Failed to get restart-required settings", e)
             return []
 
     def _get_memory_settings(self) -> Dict[str, Any]:
@@ -359,14 +365,16 @@ class ConfigAnalyzer(DatabaseAnalyzer):
                 placeholders = ",".join(["%s"] * len(connection_params))
                 cursor.execute(
                     f"""
-                    SELECT name, setting, unit, source, context
+                    SELECT name, setting, unit, source, context, vartype
                     FROM pg_settings
                     WHERE name IN ({placeholders})
                 """,
                     connection_params,
                 )
 
-                return {row["name"]: dict(row) for row in cursor.fetchall()}
+                return {
+                    row["name"]: row for row in mask_secret_settings(cursor.fetchall())
+                }
 
         except Exception as e:
             self.logger.error(f"Failed to get connection settings: {e}")
@@ -472,14 +480,16 @@ class ConfigAnalyzer(DatabaseAnalyzer):
                 placeholders = ",".join(["%s"] * len(security_params))
                 cursor.execute(
                     f"""
-                    SELECT name, setting, unit, source, context
+                    SELECT name, setting, unit, source, context, vartype
                     FROM pg_settings
                     WHERE name IN ({placeholders})
                 """,
                     security_params,
                 )
 
-                return {row["name"]: dict(row) for row in cursor.fetchall()}
+                return {
+                    row["name"]: row for row in mask_secret_settings(cursor.fetchall())
+                }
 
         except Exception as e:
             self.logger.error(f"Failed to get security settings: {e}")
