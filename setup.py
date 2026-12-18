@@ -13,7 +13,7 @@ README = (pathlib.Path(__file__).parent / "README.md").read_text()
 
 setup(
     name="ps-discovery",
-    version="2.4.0",
+    version="2.5.0",
     description="Comprehensive database and cloud infrastructure discovery tools",
     long_description=README,
     long_description_content_type="text/markdown",
