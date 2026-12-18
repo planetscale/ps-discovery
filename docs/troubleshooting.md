@@ -184,7 +184,7 @@ The cases that are easy to get wrong:
 
 ## Managed Database Environments
 
-When running against managed PostgreSQL services (AWS RDS/Aurora, GCP Cloud SQL/AlloyDB, Supabase, Heroku Postgres, Neon, etc.):
+When running against managed PostgreSQL services (AWS RDS/Aurora, GCP Cloud SQL/AlloyDB, Supabase, Heroku Postgres, Neon, Render Postgres, etc.):
 
 - **Expected Warnings**: You may see warnings about missing schema privileges or transaction errors for certain advanced features
 - **Graceful Degradation**: The tool is designed to continue analysis even when some features are restricted

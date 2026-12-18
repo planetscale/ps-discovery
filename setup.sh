@@ -303,6 +303,10 @@ add_provider_deps() {
             DEPS+=("requests>=2.32.5")
             INSTALLED_PROVIDERS="planetscale"
             ;;
+        render)
+            DEPS+=("requests>=2.32.5")
+            INSTALLED_PROVIDERS="render"
+            ;;
         snowflake)
             DEPS+=("snowflake-connector-python>=3.12.0" "cryptography>=42.0.0")
             INSTALLED_PROVIDERS="snowflake"
@@ -331,6 +335,7 @@ elif [ -t 0 ] && [ -t 1 ]; then
         "PlanetScale Postgres" \
         "Azure (Database for PostgreSQL / MySQL)" \
         "Snowflake Postgres" \
+        "Render Postgres" \
         "None (self-managed / direct connection)") || exit 130
     case "$provider_idx" in
         0) provider_choice="aws" ;;
@@ -341,6 +346,7 @@ elif [ -t 0 ] && [ -t 1 ]; then
         5) provider_choice="planetscale" ;;
         6) provider_choice="azure" ;;
         7) provider_choice="snowflake" ;;
+        8) provider_choice="render" ;;
         *) provider_choice="none" ;;
     esac
 else
@@ -530,6 +536,9 @@ if [ -n "$INSTALLED_PROVIDERS" ]; then
     fi
     if [[ $INSTALLED_PROVIDERS == *"neon"* ]]; then
         echo "     • Neon: Set your API key or NEON_API_KEY env var"
+    fi
+    if [[ $INSTALLED_PROVIDERS == *"render"* ]]; then
+        echo "     • Render: Set your API key or RENDER_API_KEY env var"
     fi
     if [[ $INSTALLED_PROVIDERS == *"planetscale"* ]]; then
         echo "     • PlanetScale: Set your service token ID and token, or the"

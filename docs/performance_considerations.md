@@ -276,7 +276,7 @@ database:
 
 ### Managed Database Environments
 
-When running against managed PostgreSQL services (AWS RDS, Cloud SQL, Supabase, Heroku Postgres, Neon, etc.):
+When running against managed PostgreSQL services (AWS RDS, Cloud SQL, Supabase, Heroku Postgres, Neon, Render, etc.):
 
 - **Default analyzers are safe** - they only read metadata
 - **Data size analyzer requires caution** - consult your cloud provider's best practices

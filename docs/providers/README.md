@@ -132,6 +132,25 @@ providers:
     discover_all: true
 ```
 
+### [Render](render.md)
+Render Postgres database discovery across workspaces.
+
+**Key Features:**
+- Database inventory across every workspace the API key can see, read replicas included
+- Plan with vCPU, RAM, and connection limit
+- PostgreSQL version, disk size, disk autoscaling, and status
+- High availability
+- IP allow list entries
+
+**Quick Start:**
+```yaml
+providers:
+  render:
+    enabled: true
+    api_key: "your-render-api-key"
+    discover_all: true
+```
+
 ### [PlanetScale](planetscale.md)
 PlanetScale Postgres estate discovery across organizations, databases and branches.
 
@@ -192,6 +211,7 @@ Each provider has different authentication methods:
 - **Supabase**: Personal access tokens, service role keys
 - **Heroku**: Platform API keys (from Dashboard or CLI)
 - **Neon**: Personal, organization, or project-scoped API keys (from the Neon console)
+- **Render**: API keys (from Account Settings). A key reaches every workspace you belong to
 - **PlanetScale**: Service tokens, sent as a token ID and token pair
 - **Snowflake**: Key pair on a service user, or `authentication: sso`. Snowflake is retiring password-only sign-in. If the account still allows a password, set `SNOWFLAKE_PASSWORD`. Do not put the password in the config file.
 
@@ -227,6 +247,10 @@ providers:
   neon:
     enabled: true
     api_key: "your-neon-api-key"
+
+  render:
+    enabled: true
+    api_key: "your-render-api-key"
 
   planetscale:
     enabled: true
@@ -288,6 +312,13 @@ export HEROKU_TARGET_APP=my-production-app  # Optional: target specific app
 export NEON_API_KEY=your-neon-api-key
 export NEON_TARGET_PROJECT=ep-broad-frost-12345    # Optional: target specific project
 export NEON_ORG_ID=org-xxxxxxxxxxxxxxxxx           # Optional: scope to a specific org
+```
+
+**Render:**
+```bash
+export RENDER_API_KEY=your-render-api-key
+export RENDER_OWNER_ID=tea-xxxxxxxxxxxxxxxxxxxx         # Optional: scope to one workspace
+export RENDER_TARGET_DATABASE=dpg-xxxxxxxxxxxxxxxxxxxx-a # Optional: target one database
 ```
 
 **PlanetScale:**
@@ -366,6 +397,9 @@ pipx install -e ".[all]"
 # Neon only
 pipx install -e ".[neon]"
 
+# Render only
+pipx install -e ".[render]"
+
 # PlanetScale only
 pipx install -e ".[planetscale]"
 
@@ -387,11 +421,12 @@ All providers generate consistent output:
     "supabase": { /* Supabase discoveries */ },
     "heroku": { /* Heroku discoveries */ },
     "neon": { /* Neon discoveries */ },
+    "render": { /* Render Postgres discoveries */ },
     "planetscale": { /* PlanetScale discoveries */ },
     "snowflake": { /* Snowflake Postgres discoveries */ }
   },
   "summary": {
-    "providers_discovered": ["aws", "gcp", "azure", "supabase", "heroku", "neon", "planetscale", "snowflake"],
+    "providers_discovered": ["aws", "gcp", "azure", "supabase", "heroku", "neon", "render", "planetscale", "snowflake"],
     "total_databases": 10,
     "total_clusters": 3,
     "total_regions": 5

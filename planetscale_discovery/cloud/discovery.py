@@ -66,6 +66,10 @@ class CloudDiscoveryTool:
             if self.config.neon.enabled:
                 self._discover_neon()
 
+            # Discover Render resources
+            if self.config.render.enabled:
+                self._discover_render()
+
             # Discover PlanetScale resources
             if self.config.planetscale.enabled:
                 self._discover_planetscale()
@@ -367,6 +371,51 @@ class CloudDiscoveryTool:
                 {
                     "timestamp": generate_timestamp(),
                     "message": f"Neon discovery failed: {e}",
+                    "type": "PROVIDER_ERROR",
+                }
+            )
+
+    def _discover_render(self) -> None:
+        """Discover Render Postgres resources."""
+        self.logger.info("Starting Render discovery")
+
+        try:
+            # Lazy import Render analyzer only when needed
+            try:
+                from .analyzers.render_analyzer import RenderAnalyzer
+            except ImportError:
+                self.logger.error(
+                    "Render dependencies not installed. Run ./setup.sh again and select Render."
+                )
+                self.results["errors"].append(
+                    {
+                        "timestamp": generate_timestamp(),
+                        "message": "Render dependencies not installed",
+                        "type": "DEPENDENCY_ERROR",
+                    }
+                )
+                return
+
+            render_analyzer = RenderAnalyzer(self.config.render, self.logger)
+
+            if not render_analyzer.authenticate():
+                for error in render_analyzer.errors:
+                    self.results["errors"].append(error)
+                return
+
+            render_results = render_analyzer.analyze()
+            self.results["providers"]["render"] = render_results
+
+            self.logger.info(
+                f"Render discovery completed. Found {len(render_results.get('databases', []))} Postgres database(s)"
+            )
+
+        except Exception as e:
+            self.logger.error(f"Render discovery failed: {e}")
+            self.results["errors"].append(
+                {
+                    "timestamp": generate_timestamp(),
+                    "message": f"Render discovery failed: {e}",
                     "type": "PROVIDER_ERROR",
                 }
             )

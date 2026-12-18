@@ -65,6 +65,9 @@ setup(
         "neon": [
             "requests>=2.32.5",
         ],
+        "render": [
+            "requests>=2.32.5",
+        ],
         "planetscale": [
             "requests>=2.32.5",
         ],
@@ -117,7 +120,7 @@ setup(
         "Programming Language :: Python :: 3.14",
     ],
     # Additional metadata
-    keywords="postgresql mysql database discovery cloud aws gcp azure supabase heroku neon planetscale snowflake",
+    keywords="postgresql mysql database discovery cloud aws gcp azure supabase heroku neon render planetscale snowflake",
     project_urls={
         "Documentation": "https://docs.planetscale.com",
         "Source": "https://github.com/planetscale/pg-discovery-tool",

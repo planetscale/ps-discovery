@@ -31,6 +31,7 @@ PROVIDERS = [
     "supabase",
     "heroku",
     "neon",
+    "render",
     "planetscale",
     "snowflake",
     "none",
