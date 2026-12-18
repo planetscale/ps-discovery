@@ -24,7 +24,11 @@ WORKLOAD = ROOT / "planetscale_discovery" / "workload"
 
 # Codes the source emits, found the same way a reader would.
 EMITTED = set()
-for source in (WORKLOAD / "collect.py", WORKLOAD / "probe.py"):
+for source in (
+    WORKLOAD / "collect.py",
+    WORKLOAD / "probe.py",
+    *sorted((WORKLOAD / "mysql").glob("*.py")),
+):
     EMITTED |= set(re.findall(r'"code": "([a-z_]+)"', source.read_text()))
 
 # The pg_stat_statements states, which init prints as a warning of their own.

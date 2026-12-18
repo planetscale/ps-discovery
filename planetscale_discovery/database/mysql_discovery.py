@@ -6,7 +6,7 @@ Main coordinator for comprehensive MySQL environment analysis.
 import logging
 import ssl
 from datetime import datetime, timezone
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 
 from .mysql_analyzers.config_analyzer import MySQLConfigAnalyzer
 from .mysql_analyzers.schema_analyzer import MySQLSchemaAnalyzer
@@ -21,6 +21,15 @@ TLS_REQUIRED_MODES = ("required", "verify-ca", "verify-identity")
 # The first PyMySQL that stops before the login when TLS is required and the
 # server offers none.
 MIN_PYMYSQL = (1, 2, 0)
+
+# MySQL 8.0 and later cache table and index statistics, such as TABLE_ROWS,
+# DATA_LENGTH, INDEX_LENGTH, UPDATE_TIME and CARDINALITY. information_schema
+# returns the cached value until it is older than
+# information_schema_stats_expiry seconds, 86400 by default. 0 makes each query
+# read the storage engine, so a row count is the engine's current estimate and
+# not a cached one up to a day old. Every analyzer uses the session that
+# connect() opens, so one SET covers all of them.
+FRESH_STATISTICS_SQL = "SET SESSION information_schema_stats_expiry = 0"
 
 
 def _uses_tls(connection) -> bool:
@@ -192,10 +201,15 @@ class MySQLDiscovery:
                 )
                 return False
             self.connection = connection
+            self._read_fresh_statistics()
 
             # Get connection info
             cursor = self.connection.cursor()
-            cursor.execute("SELECT VERSION(), CURRENT_USER(), DATABASE()")
+            # A caller that reads the server's logs marks its own statements.
+            cursor.execute(
+                self._statement_prefix()
+                + "SELECT VERSION(), CURRENT_USER(), DATABASE()"
+            )
             row = cursor.fetchone()
             cursor.close()
 
@@ -216,6 +230,29 @@ class MySQLDiscovery:
         except Exception as e:
             self.logger.error(f"Failed to connect to MySQL: {e}")
             return False
+
+    def _statement_prefix(self) -> str:
+        return self.connection_params.get("statement_prefix") or ""
+
+    def _read_fresh_statistics(self) -> None:
+        """Make information_schema read statistics from the storage engine.
+
+        MySQL 5.7 and MariaDB have no statistics cache and no such variable,
+        so they refuse the SET. Nothing is lost there, so the refusal is
+        logged at debug level, discovery continues, and no gap is recorded.
+        """
+        cursor = None
+        try:
+            cursor = self.connection.cursor()
+            cursor.execute(self._statement_prefix() + FRESH_STATISTICS_SQL)
+        except Exception as e:
+            self.logger.debug(
+                "Could not set information_schema_stats_expiry, so "
+                f"information_schema can return cached statistics: {e}"
+            )
+        finally:
+            if cursor is not None:
+                cursor.close()
 
     def run_analysis(self, modules: list = None) -> Dict[str, Any]:
         if not self.connection:
@@ -281,16 +318,21 @@ class MySQLDiscovery:
         description: str,
         error_msg: str,
         severity: str,
+        code: Optional[str] = None,
+        section: Optional[str] = None,
     ):
-        self.results["analysis_gaps"].append(
-            {
-                "module": module,
-                "type": gap_type,
-                "description": description,
-                "error_message": error_msg,
-                "severity": severity,
-            }
-        )
+        gap = {
+            "module": module,
+            "type": gap_type,
+            "description": description,
+            "error_message": error_msg,
+            "severity": severity,
+        }
+        if code is not None:
+            gap["code"] = code
+        if section is not None:
+            gap["section"] = section
+        self.results["analysis_gaps"].append(gap)
 
     def _collect_analyzer_issues(self, module_name: str, analyzer: Any):
         """Record analyzer errors and warnings as analysis gaps.
@@ -299,6 +341,8 @@ class MySQLDiscovery:
         and records the reason on the analyzer. Without this, an empty section in
         the report is indistinguishable from a section that genuinely found
         nothing -- which is how a failed query can quietly become "no columns".
+        The error's code and section are copied, so a reader can tell which
+        section failed without parsing the message.
         """
         for error in getattr(analyzer, "errors", []):
             message = error.get("message", "Analysis error")
@@ -308,12 +352,20 @@ class MySQLDiscovery:
                 message,
                 error.get("exception", message),
                 "medium",
+                code=error.get("code"),
+                section=error.get("section"),
             )
 
         for warning in getattr(analyzer, "warnings", []):
             message = warning.get("message", "Analysis warning")
             self._add_analysis_gap(
-                module_name, "analysis_warning", message, message, "low"
+                module_name,
+                "analysis_warning",
+                message,
+                message,
+                "low",
+                code=warning.get("code"),
+                section=warning.get("section"),
             )
 
     def _extract_analysis_gaps(self, module_name: str, module_results: dict):
@@ -322,15 +374,23 @@ class MySQLDiscovery:
         self._scan_for_errors(module_name, module_results, "")
 
     def _scan_for_errors(self, module_name: str, data: Any, path: str):
+        """Record an error dict in the results as a gap, without looking inside it.
+
+        An analyzer marks the dict of a failed query with a code, and the gap
+        then names the dict's path as its section.
+        """
         if isinstance(data, dict):
             if "error" in data:
                 feature_name = path or "general"
+                code = data.get("code")
                 self._add_analysis_gap(
                     module_name,
                     "analysis_error",
                     f"Failed to analyze {feature_name} in {module_name}",
                     str(data["error"]),
                     "medium",
+                    code=code,
+                    section=feature_name if code else None,
                 )
                 return  # don't recurse into an error subtree
             for key, value in data.items():

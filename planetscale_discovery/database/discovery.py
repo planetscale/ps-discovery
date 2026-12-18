@@ -7,7 +7,7 @@ Main entry point for comprehensive PostgreSQL environment analysis.
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 
 from planetscale_discovery import __version__
 import psycopg2
@@ -450,6 +450,8 @@ class PostgreSQLDiscovery:
         description: str,
         error_msg: str,
         severity: str,
+        code: Optional[str] = None,
+        section: Optional[str] = None,
     ):
         """Add an analysis gap to the results."""
         gap = {
@@ -460,6 +462,10 @@ class PostgreSQLDiscovery:
             "severity": severity,  # low, medium, high
             "impact": self._determine_impact(module, gap_type, error_msg),
         }
+        if code is not None:
+            gap["code"] = code
+        if section is not None:
+            gap["section"] = section
         self.results["analysis_gaps"].append(gap)
 
     def _collect_analyzer_issues(self, module_name: str, analyzer: Any):
@@ -469,6 +475,8 @@ class PostgreSQLDiscovery:
         and records the reason on the analyzer. Without this, an empty section in
         the report is indistinguishable from a section that genuinely found
         nothing -- which is how a failed query can quietly become "no columns".
+        The error's code and section are copied, so a reader can tell which
+        section failed without parsing the message.
         """
         for error in getattr(analyzer, "errors", []):
             message = error.get("message", "Analysis error")
@@ -479,12 +487,20 @@ class PostgreSQLDiscovery:
                 message,
                 error.get("exception", message),
                 severity,
+                code=error.get("code"),
+                section=error.get("section"),
             )
 
         for warning in getattr(analyzer, "warnings", []):
             message = warning.get("message", "Analysis warning")
             self._add_analysis_gap(
-                module_name, "analysis_warning", message, message, "low"
+                module_name,
+                "analysis_warning",
+                message,
+                message,
+                "low",
+                code=warning.get("code"),
+                section=warning.get("section"),
             )
 
     def _extract_analysis_gaps(self, module_name: str, module_results: dict):

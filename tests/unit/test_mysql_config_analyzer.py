@@ -9,11 +9,29 @@ from unittest.mock import MagicMock, patch
 from planetscale_discovery.database.mysql_analyzers.config_analyzer import (
     MySQLConfigAnalyzer,
 )
+from planetscale_discovery.database.mysql_discovery import MySQLDiscovery
 
 
 def _make_analyzer():
     mock_conn = MagicMock()
     return MySQLConfigAnalyzer(mock_conn)
+
+
+def _variables_denied():
+    """A connection on which SHOW GLOBAL VARIABLES fails.
+
+    On MySQL 5.7 with show_compatibility_56 off, the statement reads
+    performance_schema.global_variables, and a user without SELECT on it gets
+    error 1142, as PyMySQL raises it.
+    """
+    cursor = MagicMock()
+    cursor.execute.side_effect = Exception(
+        1142,
+        "SELECT command denied to user 'discovery'@'%' " "for table 'global_variables'",
+    )
+    connection = MagicMock()
+    connection.cursor.return_value = cursor
+    return connection, cursor
 
 
 class TestVariableCollection:
@@ -53,6 +71,36 @@ class TestVariableCollection:
         result = analyzer._get_all_variables()
         assert result == {}
         assert len(analyzer.errors) == 1
+
+    def test_a_failed_variables_read_runs_once(self):
+        """Catches SHOW GLOBAL VARIABLES run again, and its failure recorded
+        again, for each section that reads the variables."""
+        connection, cursor = _variables_denied()
+        analyzer = MySQLConfigAnalyzer(connection)
+
+        analyzer.analyze()
+
+        assert [c.args[0] for c in cursor.execute.call_args_list] == [
+            "SHOW GLOBAL VARIABLES"
+        ]
+        assert [(e.get("section"), e.get("code")) for e in analyzer.errors] == [
+            ("all_variables", "query_failed")
+        ]
+
+    def test_a_failed_variables_read_records_a_gap_for_each_section(self):
+        """Catches a gap without a code for version_info, and the same gap for
+        all_variables recorded once for each read of the variables."""
+        connection, _ = _variables_denied()
+        discovery = MySQLDiscovery({"host": "h", "user": "u", "database": "d"})
+        discovery.connection = connection
+
+        discovery.run_analysis(["config"])
+
+        gaps = discovery.results["analysis_gaps"]
+        assert [(g["type"], g.get("section"), g.get("code")) for g in gaps] == [
+            ("analysis_error", "version_info", "query_failed"),
+            ("analysis_error", "all_variables", "query_failed"),
+        ]
 
 
 class TestVersionInfo:
@@ -125,6 +173,21 @@ class TestVersionInfo:
             info = analyzer._get_version_info()
 
         assert info["distribution"] == "Percona Server"
+
+    def test_version_info_reports_a_failed_variables_read(self):
+        """Catches the version parsed from the empty variables of a failed
+        read, which raised ValueError on int("") and recorded the error
+        without a code."""
+        connection, _ = _variables_denied()
+        analyzer = MySQLConfigAnalyzer(connection)
+
+        result = analyzer.analyze()
+
+        assert result["version_info"] == {
+            "error": 'Failed to get variables: (1142, "SELECT command denied '
+            "to user 'discovery'@'%' for table 'global_variables'\")",
+            "code": "query_failed",
+        }
 
     def test_version_info_handles_two_part_version(self):
         """Version strings without a patch component shouldn't crash."""

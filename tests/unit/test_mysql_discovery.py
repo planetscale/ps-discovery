@@ -3,6 +3,7 @@ Unit tests for MySQLDiscovery orchestrator — SSL handling and
 analysis-gap extraction.
 """
 
+import logging
 import pytest
 import socket
 from ssl import CERT_NONE, SSLSocket
@@ -45,6 +46,21 @@ class TestSSLHandling:
             discovery = MySQLDiscovery(params)
             assert discovery.connect() is True
         return captured
+
+    def test_a_statement_prefix_marks_the_connect_statement(self, base_params):
+        """Catches the prefix a slow log reader filters on left off."""
+        cursor = MagicMock()
+        cursor.fetchone.return_value = ("8.0.34", "ps@%", "app")
+        fake_pymysql = MagicMock()
+        fake_pymysql.connect.return_value.cursor.return_value = cursor
+        params = {**base_params, "statement_prefix": "/* ps-discovery */ "}
+        with patch.dict("sys.modules", {"pymysql": fake_pymysql}):
+            assert MySQLDiscovery(params).connect() is True
+        assert [c.args for c in cursor.execute.call_args_list] == [
+            ("/* ps-discovery */ SET SESSION information_schema_stats_expiry = 0",),
+            ("/* ps-discovery */ SELECT VERSION(), CURRENT_USER(), DATABASE()",),
+        ]
+        assert "statement_prefix" not in fake_pymysql.connect.call_args.kwargs
 
     def test_ssl_disabled_sets_ssl_disabled(self, base_params):
         base_params["ssl_mode"] = "disabled"
@@ -362,6 +378,24 @@ class TestScanForErrors:
         assert len(discovery.results["analysis_gaps"]) == 1
         assert discovery.results["analysis_gaps"][0]["error_message"] == "outer"
 
+    def test_a_coded_error_names_its_path_as_the_section(self, discovery):
+        """Catches the gap of a failed query that an analyzer reported in its
+        results without the code and section."""
+        discovery._extract_analysis_gaps(
+            "security",
+            {
+                "ssl_status": {"error": "denied", "code": "query_failed"},
+                "grant_summary": {"error": "parse failed"},
+            },
+        )
+
+        gaps = discovery.results["analysis_gaps"]
+        assert [(g.get("code"), g.get("section")) for g in gaps] == [
+            ("query_failed", "ssl_status"),
+            (None, None),
+        ]
+        assert "code" not in gaps[1] and "section" not in gaps[1]
+
     def test_no_gaps_when_no_errors(self, discovery):
         discovery._extract_analysis_gaps(
             "schema", {"tables": [{"name": "users"}, {"name": "orders"}]}
@@ -419,6 +453,51 @@ class TestCollectAnalyzerIssues:
         )
         assert discovery.results["analysis_gaps"] == []
 
+    def test_a_failed_query_gap_carries_its_code_and_section(self, discovery):
+        """Catches a reader left to parse the SQL in the message to find the
+        section that a failed query left empty."""
+        analyzer = SimpleNamespace(
+            errors=[
+                {
+                    "message": "Query execution failed: SELECT trigger_name ...",
+                    "exception": "SELECT command denied to user",
+                    "code": "query_failed",
+                    "section": "trigger_analysis",
+                },
+                {
+                    "message": "Failed to get routine parameters: denied",
+                    "exception": "denied",
+                    "code": "query_failed",
+                    "section": "routine_analysis",
+                },
+                {"message": "Failed to get version info: bad version string"},
+            ],
+            warnings=[
+                {
+                    "message": "SSL status unavailable: denied",
+                    "code": "query_failed",
+                    "section": "ssl_status",
+                },
+                {"message": "Processlist shows 3 of 40 connected threads"},
+            ],
+        )
+
+        discovery._collect_analyzer_issues("schema", analyzer)
+
+        gaps = discovery.results["analysis_gaps"]
+        assert [(g.get("code"), g.get("section")) for g in gaps] == [
+            ("query_failed", "trigger_analysis"),
+            ("query_failed", "routine_analysis"),
+            (None, None),
+            ("query_failed", "ssl_status"),
+            (None, None),
+        ]
+        assert "code" not in gaps[2] and "section" not in gaps[2]
+        assert "code" not in gaps[4] and "section" not in gaps[4]
+        assert gaps[0]["description"] == (
+            "Query execution failed: SELECT trigger_name ..."
+        )
+
 
 class TestDatabaseScope:
     """mysql.database limits schema discovery to that one database.
@@ -470,3 +549,101 @@ class TestDatabaseScope:
         for query, args in info_schema:
             assert args is None, query
             assert "NOT IN ('" in query, query
+
+
+class TestFreshStatistics:
+    """information_schema reads table statistics from the storage engine.
+
+    MySQL 8.0 and later cache TABLE_ROWS, DATA_LENGTH and INDEX_LENGTH for up
+    to a day by default. On MySQL 8.4, a table loaded with 5,003 rows read 33
+    from the cache, and 5,003 after the SET below.
+    """
+
+    # The literal text, not the production constant, so a changed value or
+    # scope fails here. Only a live server can show the effect of the setting.
+    SET_SQL = "SET SESSION information_schema_stats_expiry = 0"
+
+    def _run(self, base_params, version, refuse_set=False):
+        """Connect with a fake PyMySQL and run the schema analysis.
+
+        Returns whether connect() succeeded, the results, and every statement
+        sent, in order. With refuse_set, the server refuses any SET, as MySQL
+        5.7 and MariaDB refuse this variable.
+        """
+        executed = []
+
+        def execute(query, args=None):
+            sql = " ".join(query.split())
+            executed.append(sql)
+            if refuse_set and sql.upper().startswith("SET "):
+                raise Exception(
+                    '(1193, "Unknown system variable '
+                    "'information_schema_stats_expiry'\")"
+                )
+
+        cursor = MagicMock()
+        cursor.execute.side_effect = execute
+        cursor.fetchone.return_value = (version, "ps@%", "app")
+        cursor.fetchall.return_value = []
+        conn = MagicMock()
+        conn.cursor.return_value = cursor
+        fake_pymysql = MagicMock()
+        fake_pymysql.connect.return_value = conn
+
+        with patch.dict("sys.modules", {"pymysql": fake_pymysql}):
+            discovery = MySQLDiscovery(base_params)
+            connected = discovery.connect()
+        results = discovery.run_analysis(["schema"]) if connected else None
+        return connected, results, executed
+
+    def test_the_session_sets_the_cache_expiry_to_zero_before_any_read(
+        self, base_params
+    ):
+        """Catches row counts and sizes read from a cache up to a day old."""
+        connected, _, executed = self._run(base_params, "8.4.3")
+
+        assert connected is True
+        assert self.SET_SQL in executed
+        first_read = next(
+            i for i, sql in enumerate(executed) if "information_schema." in sql
+        )
+        assert executed.index(self.SET_SQL) < first_read
+
+    @pytest.fixture
+    def module_log(self, caplog, monkeypatch):
+        """Every record from mysql_discovery, after any earlier test.
+
+        setup_logging() turns off propagation at the planetscale_discovery
+        logger, so once a test has run main(), the root handler that caplog
+        reads gets nothing. Its handler goes on the module's logger instead,
+        with propagation off there too, so a record is not seen twice.
+        """
+        name = "planetscale_discovery.database.mysql_discovery"
+        logger = logging.getLogger(name)
+        caplog.set_level(logging.DEBUG, logger=name)
+        monkeypatch.setattr(logger, "propagate", False)
+        logger.addHandler(caplog.handler)
+        yield caplog
+        logger.removeHandler(caplog.handler)
+
+    def test_a_refused_set_neither_stops_discovery_nor_records_a_gap(
+        self, base_params, module_log
+    ):
+        """Catches MySQL 5.7 or MariaDB failing discovery, or reporting a gap,
+        for a cache they do not have."""
+        _, accepted, _ = self._run(base_params, "8.4.3")
+        connected, refused, executed = self._run(
+            base_params, "5.7.44-log", refuse_set=True
+        )
+
+        assert connected is True
+        # The statements after the SET still ran.
+        assert refused["connection_info"]["version_string"] == "5.7.44-log"
+        assert any("information_schema.tables" in sql for sql in executed)
+        assert refused["analysis_gaps"] == accepted["analysis_gaps"]
+        levels = [
+            r.levelno
+            for r in module_log.records
+            if "information_schema_stats_expiry" in r.getMessage()
+        ]
+        assert levels == [logging.DEBUG]

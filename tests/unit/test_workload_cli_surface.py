@@ -2,10 +2,10 @@
 
 The workload subcommands originally borrowed the shared discovery argument
 helpers, which carry --engine {postgres,mysql}, --analyzers, --providers and
-four MySQL SSL options. None of them reach a capture: it is PostgreSQL only, it
-runs no analyzer and it writes to --session. A customer reading that help saw
-MySQL support this command has never had, and passing --engine mysql was
-accepted and then silently ignored.
+four MySQL SSL options. None of them reach a capture: it reads its engine from
+the config file, it runs no analyzer and it writes to --session. A customer
+reading that help saw options this command did not read, and passing --engine
+mysql was accepted and then silently ignored.
 """
 
 import argparse
@@ -91,8 +91,12 @@ class TestHelpShowsOnlyRelevantFlags:
             )
 
 
-class TestMysqlIsRefused:
-    """A config file, or --engine before the subcommand, can still say mysql."""
+class TestMysqlIsDispatched:
+    """A config file, or --engine before the subcommand, can say mysql.
+
+    MySQL capture once did not exist, and a mysql engine was refused here. It
+    now goes to the MySQL commands, with the workload block from mysql:.
+    """
 
     class _Config:
         def __init__(self, engine):
@@ -102,16 +106,25 @@ class TestMysqlIsRefused:
         workload_command = "init"
         session = "./wl"
 
-    def test_a_mysql_engine_is_a_usage_error(self, mocker):
+    def test_a_mysql_engine_reads_the_mysql_workload_block(self, mocker):
         logger = mocker.Mock()
         code = handle_workload(self._Args(), self._Config("mysql"), logger)
         assert code == EXIT_USAGE
-        assert "PostgreSQL only" in logger.error.call_args[0][0]
+        assert "mysql.workload.enabled" in logger.error.call_args[0][0]
 
-    def test_it_is_not_silently_ignored(self, mocker):
+    def test_it_is_not_silently_run_as_postgres(self, mocker):
         """It ran a PostgreSQL capture and exited 0, which looked like success."""
         logger = mocker.Mock()
         assert handle_workload(self._Args(), self._Config("mysql"), logger) != 0
+
+    def test_an_enabled_mysql_workload_goes_to_the_mysql_commands(self, mocker):
+        from planetscale_discovery.workload.mysql import cli as mysql_cli
+
+        handle = mocker.patch.object(mysql_cli, "handle", return_value=0)
+        config = self._Config("mysql")
+        config.mysql = mocker.Mock(workload=WorkloadConfig(enabled=True))
+        assert handle_workload(self._Args(), config, mocker.Mock()) == 0
+        assert handle.call_args[0][0] == "init"
 
     def test_status_needs_no_engine(self, mocker):
         """status touches no database, so the engine cannot matter."""

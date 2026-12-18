@@ -2,7 +2,8 @@
 
 ## Overview
 
-This document describes what `ps-discovery workload finalize` writes.
+This document describes what `ps-discovery workload finalize` writes. A capture
+on MySQL writes different files, described in [MySQL bundle](#mysql-bundle).
 
 The bundle is the deliverable of a workload capture. Hand it to the PlanetScale
 migration team, who use it to plan a sharding scheme for a migration to
@@ -597,6 +598,116 @@ no extra keys.
 
 Both filenames carry identical bytes, because the planning tools open the
 `-card` name.
+
+## MySQL bundle
+
+A capture on MySQL writes a different set of files. The sections earlier in
+this document describe the PostgreSQL bundle only. The MySQL bundle directory
+is named `workload-<id>`, where the id comes from the server and the capture
+window.
+
+| File | Holds |
+| --- | --- |
+| `workload.csv` | One row for each statement and interval |
+| `schema.sql` | `SHOW CREATE TABLE` for each base table in scope, after a `USE` for its database. The `AUTO_INCREMENT=` table option, the table's next id, is left out |
+| `manifest.json` | When the capture ran, its intervals, and the `performance_schema` settings |
+| `coverage.json` | The statements the digest table could not describe, and the statements left out of `workload.csv` |
+| `README.md` | The same counts and caveats, for a person |
+| `burst.csv` | Only with `capture_log` on: each statement of the slow log with its literal values, its session and its timing |
+| `histograms.tsv` | Only with distributions declared: the histogram of each declared column, with its values |
+
+### workload.csv
+
+A CSV file with a header row. Each row is one statement in one interval in
+which it ran:
+
+| Column | Holds |
+| --- | --- |
+| `timestamp` | The end of the interval, in RFC 3339 UTC |
+| `schema` | The statement's default database, empty when it had none |
+| `query` | The digest text |
+| `times_called` | The calls in the interval |
+| `total_query_time_us` | The total time of those calls, in microseconds |
+| `rows_sent` | The rows the calls returned |
+| `rows_examined` | The rows the calls read |
+
+The digest text is MySQL's normalized statement. Each literal is `?`, a list of
+values is `(...)`, and a multi-row `INSERT` ends with `/* , ... */`. MySQL also
+writes some words differently from the statement: an unqualified column with a
+keyword's name, such as `status`, becomes `STATUS`, and `INTERVAL ? DAY` becomes
+`INTERVAL ? SQL_TSI_DAY`. A digest text therefore does not always parse as SQL.
+The tool writes the text as MySQL gives it, after redaction, and parses
+nothing.
+
+Three filters apply, in this order:
+
+1. The statement is a `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `REPLACE`.
+2. The digest text does not end with `...`, and is less than 90% of the digest
+   length limit in bytes. MySQL does not always mark a cut, so a longer text may
+   end in the middle of the statement, and may have lost a table's name.
+3. The statement names a table in `schema.sql`. A table named with its database,
+   `` `crm` . `leads` ``, counts when that database and table were captured. A
+   table named alone counts when it was captured in the statement's default
+   database, the `schema` column.
+
+### histograms.tsv
+
+Written only when columns are declared under `mysql.workload.distributions`
+and at least one has a histogram. **It holds values**: each bucket of a
+histogram holds a value of the column, or the bounds of a range of values.
+
+One line per column, with no header: the column as `schema.table.column`, a
+tab, and the `HISTOGRAM` JSON from `information_schema.COLUMN_STATISTICS`,
+unchanged. A singleton histogram lists each value with its cumulative
+frequency. An equi-height histogram lists ranges, each with its cumulative
+frequency and its count of distinct values. A string value is written as
+`base64:type254:<base64>`, as MySQL gives it. `coverage.json` names each
+column's histogram type, bucket count, sampling rate and last update under
+`histograms`, with no value, and lists the declared columns that had no
+histogram.
+
+### burst.csv
+
+Written only with `capture_log` on, when a query log window falls inside the
+capture and a statement in it names a captured table. **It holds literal
+values**: each statement as the slow log recorded it.
+
+| Column | Holds |
+| --- | --- |
+| `timestamp` | When the statement started, in RFC 3339 UTC |
+| `session_id` | `<window>.<run>.<thread id>`. A thread id names one connection only within one run of the server, and no transaction spans two windows |
+| `user` | The user that ran it |
+| `schema` | Its default database, empty when it had none |
+| `query` | The statement text, with its values |
+| `query_time` | Its time, in seconds |
+| `lock_time` | Its time waiting for locks, in seconds |
+| `rows_sent` | The rows it returned |
+| `rows_examined` | The rows it read |
+
+A statement is kept when it names a captured table. `BEGIN`, `START
+TRANSACTION`, `COMMIT`, `ROLLBACK` and `SET autocommit` are kept where they
+open or close a transaction that holds a kept statement, so a reader frames
+each transaction per `session_id` from the statement text, and finds no
+transaction that is only a `BEGIN` and a `COMMIT`. A statement on another
+table inside a kept transaction is left out. A protocol command, such as a
+`COM_STMT_PREPARE`, is not a statement and is left out.
+
+### coverage.json
+
+Counts over the intervals that were not skipped:
+
+| Key | Holds |
+| --- | --- |
+| `intervals`, `skipped_intervals` | The intervals, and those skipped because their two snapshots came from different servers |
+| `server_restarts` | The intervals in which the server restarted |
+| `digest_calls` | The calls counted in the digest table |
+| `overflow_calls` | The calls in the overflow row, after the table filled |
+| `digest_lost` | The increase of `Performance_schema_digest_lost` |
+| `binary_protocol_executions` | Statements counted under `statement/com/Execute`, which have no digest row |
+| `sql_executes` | SQL `EXECUTE` statements, whose digest text names no table |
+| `stored_program_statements` | Statements inside stored programs, which have no digest |
+| `intervals_without_event_counts` | Intervals in which the three counts above could not be read |
+| `excluded` | For each reason a statement was left out of `workload.csv`, the statements and their calls |
 
 ## Verifying the format
 

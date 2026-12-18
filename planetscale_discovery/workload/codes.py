@@ -5,7 +5,8 @@ Two blocks, and the split is what the operator does next:
 ``E1xx``  the capture cannot proceed. ``init`` stops with exit code 5.
 ``W2xx``  the capture proceeds, and the result carries a qualification.
 
-There is no third case. A capture without ``pg_stat_statements`` has no query
+There is no third case. A capture without ``pg_stat_statements``, or on MySQL
+without the performance_schema statement digests, has no query
 workload, and a sharding scheme is planned from the workload, so a run that
 cannot read it is a failure rather than a lesser success. Scan counters say a
 table is read often; they never say which column a query filtered on.
@@ -28,6 +29,11 @@ FATAL_CODES: Dict[str, str] = {
     "tracking_disabled": "E108",
     "insufficient_statistics_privileges": "E106",
     "replica_target": "E107",
+    # MySQL, where performance_schema holds the statement digests.
+    "performance_schema_off": "E112",
+    "statement_digests_off": "E113",
+    "digests_unreadable": "E114",
+    "vtgate": "E115",
 }
 
 # The capture proceeds. Each qualifies the result.
@@ -54,6 +60,21 @@ WARNING_CODES: Dict[str, str] = {
     "connection_lost": "W216",
     # A stored query log window that finalize could not place in this capture.
     "burst_outside_window": "W215",
+    # MySQL: what the digest table could not describe.
+    "digest_table_full": "W222",
+    "statements_without_digest": "W223",
+    "digest_text_cut": "W224",
+    "server_restarted": "W225",
+    "server_changed": "W226",
+    "statement_timing_off": "W227",
+    # MySQL: the slow log that capture_log reads.
+    "slow_log_off": "W228",
+    "slow_log_partial": "W229",
+    "slow_log_table_unavailable": "W230",
+    "slow_log_row_cap": "W231",
+    "log_windows_overlap": "W233",
+    # MySQL: a declared column with no histogram to capture.
+    "histogram_missing": "W232",
 }
 
 ALL_CODES: Dict[str, str] = {**FATAL_CODES, **WARNING_CODES}
