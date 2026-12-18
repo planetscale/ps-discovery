@@ -15,7 +15,7 @@ try:
 except ImportError:
     HAS_NEON_LIBS = False
 
-from ...common.base_analyzer import CloudAnalyzer
+from ...common.base_analyzer import READ_FAILED, CloudAnalyzer
 from ...common.utils import generate_timestamp
 
 # Neon Compute Unit (CU) specifications
@@ -263,7 +263,8 @@ class NeonAnalyzer(CloudAnalyzer):
                 if not orgs:
                     self.add_warning(
                         "Neon API requires an org_id but no organizations were "
-                        "discoverable for this key. Pass --neon-org-id explicitly."
+                        "discoverable for this key. Pass --neon-org-id explicitly.",
+                        code=READ_FAILED,
                     )
                     return projects
                 self.logger.info(
@@ -311,13 +312,15 @@ class NeonAnalyzer(CloudAnalyzer):
                 if "org_id" in msg:
                     return [], True
                 self.add_warning(
-                    f"Neon API error listing projects: {body or 'HTTP 400'}"
+                    f"Neon API error listing projects: {body or 'HTTP 400'}",
+                    code=READ_FAILED,
                 )
                 return [], False
 
             if response.status_code != 200:
                 self.add_warning(
-                    f"Neon API error listing projects: HTTP {response.status_code}"
+                    f"Neon API error listing projects: HTTP {response.status_code}",
+                    code=READ_FAILED,
                 )
                 return [], False
 
@@ -325,7 +328,7 @@ class NeonAnalyzer(CloudAnalyzer):
             return list(data.get("projects", [])), False
 
         except Exception as e:
-            self.add_warning(f"Failed to list projects: {e}")
+            self.add_warning(f"Failed to list projects: {e}", code=READ_FAILED)
             return [], False
 
     def _list_user_organizations(self) -> List[Dict[str, Any]]:
@@ -379,7 +382,10 @@ class NeonAnalyzer(CloudAnalyzer):
                     f"{self.api_base_url}/projects/{project_id}"
                 )
                 if response.status_code != 200:
-                    self.add_warning(f"Failed to get project details for {project_id}")
+                    self.add_warning(
+                        f"Failed to get project details for {project_id}",
+                        code=READ_FAILED,
+                    )
                     return None
                 data = response.json()
                 project_info = data.get("project", data)
@@ -434,7 +440,9 @@ class NeonAnalyzer(CloudAnalyzer):
             return project_data
 
         except Exception as e:
-            self.add_warning(f"Failed to analyze project {project_id}: {e}")
+            self.add_warning(
+                f"Failed to analyze project {project_id}: {e}", code=READ_FAILED
+            )
             return None
 
     def _get_branches(self, project_id: str) -> List[Dict[str, Any]]:
@@ -570,13 +578,15 @@ class NeonAnalyzer(CloudAnalyzer):
 
                 if response.status_code == 429:
                     self.add_warning(
-                        "Neon API rate limit reached. Results may be incomplete."
+                        "Neon API rate limit reached. Results may be incomplete.",
+                        code=READ_FAILED,
                     )
                     break
 
                 if response.status_code != 200:
                     self.add_warning(
-                        f"Neon API error during pagination: HTTP {response.status_code}"
+                        f"Neon API error during pagination: HTTP {response.status_code}",
+                        code=READ_FAILED,
                     )
                     break
 
@@ -603,7 +613,7 @@ class NeonAnalyzer(CloudAnalyzer):
                 request_params["cursor"] = cursor
 
             except Exception as e:
-                self.add_warning(f"Error during pagination: {e}")
+                self.add_warning(f"Error during pagination: {e}", code=READ_FAILED)
                 break
 
         return all_items

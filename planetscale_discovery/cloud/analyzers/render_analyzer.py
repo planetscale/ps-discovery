@@ -19,7 +19,7 @@ try:
 except ImportError:
     HAS_RENDER_LIBS = False
 
-from ...common.base_analyzer import CloudAnalyzer
+from ...common.base_analyzer import READ_FAILED, CloudAnalyzer
 from ...common.utils import generate_timestamp
 
 # Render Postgres compute plans: plan ID -> vCPU, RAM, and max connections.
@@ -368,20 +368,23 @@ class RenderAnalyzer(CloudAnalyzer):
 
                 if response.status_code == 429:
                     self.add_warning(
-                        "Render API rate limit reached. Results may be incomplete."
+                        "Render API rate limit reached. Results may be incomplete.",
+                        code=READ_FAILED,
                     )
                     break
 
                 if response.status_code != 200:
                     self.add_warning(
-                        f"Render API error listing {item_key}: HTTP {response.status_code}"
+                        f"Render API error listing {item_key}: HTTP {response.status_code}",
+                        code=READ_FAILED,
                     )
                     break
 
                 page = response.json()
                 if not isinstance(page, list):
                     self.add_warning(
-                        f"Unexpected Render API response listing {item_key}"
+                        f"Unexpected Render API response listing {item_key}",
+                        code=READ_FAILED,
                     )
                     break
 
@@ -397,7 +400,7 @@ class RenderAnalyzer(CloudAnalyzer):
                 request_params["cursor"] = cursor
 
             except Exception as e:
-                self.add_warning(f"Error during pagination: {e}")
+                self.add_warning(f"Error during pagination: {e}", code=READ_FAILED)
                 break
 
         return all_items

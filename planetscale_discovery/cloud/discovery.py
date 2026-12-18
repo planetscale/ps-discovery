@@ -80,8 +80,6 @@ class CloudDiscoveryTool:
             # Generate summary
             self._generate_summary()
 
-            self.logger.info("Cloud discovery completed successfully")
-
         except Exception as e:
             self.logger.error(f"Discovery failed: {e}")
             self.results["errors"].append(

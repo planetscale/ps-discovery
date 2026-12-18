@@ -66,6 +66,43 @@ for. Usually that is the same section. When `SHOW GLOBAL VARIABLES` fails, the
 `config` module records a gap for `all_variables` and a gap for
 `version_info`, because the version is read from the variables.
 
+### Collection status
+
+`summary.collection_status` says whether the report holds the metadata of each
+source the run was asked to collect. Only the database, when database discovery
+ran, and the cloud providers that were enabled are listed.
+
+```json
+"collection_status": {
+  "complete": false,
+  "sources": [
+    {"source": "database", "engine": "postgres", "status": "not_collected"},
+    {"source": "aws", "status": "incomplete", "detail": "5 errors"}
+  ]
+}
+```
+
+| `status` | Database | Cloud provider |
+| --- | --- | --- |
+| `collected` | Every analysis module returned a result | Its section records no error and no `read_failed` warning |
+| `incomplete` | Some modules failed. `detail` names them | Its section records errors, or warnings coded `read_failed`. `detail` counts them |
+| `not_collected` | No database result, or every module failed | No section, or a section that holds only an error |
+
+`complete` is `true` only when every source listed is `collected`. A provider
+records a warning with `code: read_failed` when a read that lists its
+resources, or that reads one project, app, organization, server, instance or
+cluster, was denied, rate limited or failed, so the resource is missing from the
+report or empty. On Azure, any read denied with HTTP 401 or 403 is coded the
+same way. A failed read of a resource's details, such as a Neon project's
+branches, leaves the resource in the report and is not coded. Neither is the
+AWS lookup of `--target-database`, which also fails in each region that does
+not hold the target. Other provider
+warnings do not make it `incomplete`. Analysis
+gaps alone do not make a database `incomplete`; see
+[Analysis gaps](#analysis-gaps). The header of the summary printed at the end of
+a run says `COMPLETE` or `INCOMPLETE` from this status. When a run writes no
+report, the summary says `DISCOVERY FAILED: NO RESULTS FILE WRITTEN`.
+
 ### Citus tables
 
 On a database with the Citus extension, the existing fields keep their names,

@@ -9,6 +9,10 @@ from datetime import datetime, timezone
 
 # The code on an error, and on its analysis gap, when a query failed.
 QUERY_FAILED = "query_failed"
+# The code on a warning when a cloud provider could not list its resources or
+# read one of them, or on Azure any denied read, so the run reports the
+# provider as incomplete. A failed read of a resource's details is not coded.
+READ_FAILED = "read_failed"
 
 
 class BaseAnalyzer(ABC):

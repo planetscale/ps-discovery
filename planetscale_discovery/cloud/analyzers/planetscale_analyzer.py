@@ -16,7 +16,7 @@ try:
 except ImportError:
     HAS_PLANETSCALE_LIBS = False
 
-from ...common.base_analyzer import CloudAnalyzer
+from ...common.base_analyzer import READ_FAILED, CloudAnalyzer
 from ...common.utils import generate_timestamp
 
 POSTGRES_KIND = "postgresql"
@@ -216,13 +216,15 @@ class PlanetScaleAnalyzer(CloudAnalyzer):
                 if response.status_code == 429:
                     self.add_warning(
                         "PlanetScale API rate limit reached. "
-                        "Results may be incomplete."
+                        "Results may be incomplete.",
+                        code=READ_FAILED,
                     )
                     break
                 if response.status_code != 200:
                     self.add_warning(
                         f"PlanetScale API error during pagination: "
-                        f"HTTP {response.status_code} for {url}"
+                        f"HTTP {response.status_code} for {url}",
+                        code=READ_FAILED,
                     )
                     break
 
@@ -240,7 +242,7 @@ class PlanetScaleAnalyzer(CloudAnalyzer):
                 request_params["page"] = next_page
 
             except Exception as e:
-                self.add_warning(f"Error during pagination: {e}")
+                self.add_warning(f"Error during pagination: {e}", code=READ_FAILED)
                 break
 
         return all_items
@@ -266,7 +268,9 @@ class PlanetScaleAnalyzer(CloudAnalyzer):
             try:
                 organizations.append(self._analyze_organization(org_name))
             except Exception as e:
-                self.add_warning(f"Failed to analyze organization {org_name}: {e}")
+                self.add_warning(
+                    f"Failed to analyze organization {org_name}: {e}", code=READ_FAILED
+                )
 
         return organizations
 
@@ -346,7 +350,9 @@ class PlanetScaleAnalyzer(CloudAnalyzer):
                     continue
                 postgres.append(database)
         except Exception as e:
-            self.add_warning(f"Failed to list databases for {org_name}: {e}")
+            self.add_warning(
+                f"Failed to list databases for {org_name}: {e}", code=READ_FAILED
+            )
 
         if target and not postgres:
             self.add_warning(
