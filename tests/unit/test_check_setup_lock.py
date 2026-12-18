@@ -46,7 +46,7 @@ def test_a_version_the_lock_pins_for_another_target_is_not_pinned():
     """Catches a pin matched by name and version alone, whatever its marker."""
     entries = check.parse_lock(LOCK)
     linux = check.environment(LINUX, (3, 10))
-    assert check.unpinned({"cryptography": "50.0.2"}, entries, linux) == []
+    assert check.unpinned({"cryptography": "51.0.1"}, entries, linux) == []
     assert check.unpinned({"cryptography": "46.0.7"}, entries, linux) == [
         "cryptography==46.0.7"
     ]
