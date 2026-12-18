@@ -13,7 +13,7 @@ RUN apt-get update && \
 COPY requirements.txt requirements-lock.txt requirements-dev-lock.txt setup.py README.md ./
 RUN pip install --no-cache-dir --require-hashes -r requirements-lock.txt && \
     pip install --no-cache-dir --require-hashes -r requirements-dev-lock.txt && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir -r requirements.txt setuptools
 
 # Copy source code
 COPY . .

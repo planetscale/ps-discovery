@@ -5,12 +5,13 @@ on:
     tags:
       - 'v*.*.*'  # Trigger on version tags like v1.0.0
 
-permissions:
-  contents: write  # Required to create releases and upload assets
+permissions: {}
 
 jobs:
   build-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # Required to create releases and upload assets
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -77,3 +78,50 @@ jobs:
           --notes-file "dist/ps-discovery-${{ steps.get_version.outputs.version }}/RELEASE_NOTES.txt" \
           "dist/ps-discovery-${{ steps.get_version.outputs.version }}.zip" \
           "dist/ps-discovery-${{ steps.get_version.outputs.version }}.zip.sha256"
+
+  # Builds the sdist and the wheel that publish-pypi uploads.
+  build-dist:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      with:
+        python-version: "3.11"
+
+    # The build tools come from a hash-pinned lock, and --no-isolation builds
+    # with them, so the build fetches nothing by version range.
+    - name: Build the sdist and the wheel
+      run: |
+        python -m pip install --require-hashes --only-binary :all: -r requirements/build-lock.txt
+        python -m build --no-isolation
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: dist
+        path: dist/
+
+  # Uploads the sdist and the wheel to PyPI with Trusted Publishing (OIDC).
+  # Only planetscale/ps-discovery publishes. This job runs after the GitHub
+  # release, because an upload to PyPI cannot be undone.
+  publish-pypi:
+    needs: [build-release, build-dist]
+    if: github.repository == 'planetscale/ps-discovery'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # Required for Trusted Publishing
+
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: dist
+        path: dist/
+
+    - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
