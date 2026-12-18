@@ -6,6 +6,7 @@ extension. The statement column list is built from information_schema.columns
 because the columns move across majors, so one code path covers 12 through 18.
 """
 
+import re
 import time
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -13,6 +14,10 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from planetscale_discovery.common.base_analyzer import DatabaseAnalyzer
 from planetscale_discovery.common.sanitize import redact_sql, statement_kind
 from planetscale_discovery.common.utils import generate_timestamp
+from planetscale_discovery.database.analyzers.performance_analyzer import (
+    PGSS_TIMING_COLUMNS,
+)
+from planetscale_discovery.workload.valuehash import join_hash, refusal_reason
 
 STATUS_OK = "ok"
 STATUS_DEGRADED = "degraded"  # usable, but something is worth reporting
@@ -27,11 +32,9 @@ COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
     "query": ("query",),
     "calls": ("calls",),
     "rows": ("rows",),
-    "total_exec_time": ("total_exec_time", "total_time"),
-    "min_exec_time": ("min_exec_time", "min_time"),
-    "max_exec_time": ("max_exec_time", "max_time"),
-    "mean_exec_time": ("mean_exec_time", "mean_time"),
-    "stddev_exec_time": ("stddev_exec_time", "stddev_time"),
+    # The timing columns renamed in pg_stat_statements 1.8. The query
+    # performance report reads the same pairs.
+    **PGSS_TIMING_COLUMNS,
     "plans": ("plans",),
     "total_plan_time": ("total_plan_time",),
     "shared_blks_hit": ("shared_blks_hit",),
@@ -141,22 +144,29 @@ ORDER BY s.schemaname, s.relname, s.indexrelname
 # the full list runs to default_statistics_target (100) entries per column.
 MCF_KEPT = 10
 
-# Frequencies, never values. most_common_vals and histogram_bounds hold sampled
-# rows from the customer's tables; this query reads neither. most_common_freqs is an
+# Frequencies, and the values behind the first MCF_KEPT of them as hashes.
+# most_common_vals and histogram_bounds hold sampled rows from the customer's
+# tables. histogram_bounds is never read. most_common_vals is read only as far as
+# the frequencies kept, and _column_row replaces each value with its join hash as
+# it is read, so no snapshot holds a value. most_common_freqs is an
 # array of floats describing how often the values in that list occur, which is
 # what says whether a candidate shard key spreads evenly or piles onto one shard.
+# The column's type decides how a value is hashed.
 # reltuples and the analyze timestamps ride along: n_distinct decodes against
 # a real row count, and a stale reading shows. in_index_or_constraint marks index keys and PK/FK/unique columns.
-COLUMN_SQL = """
+COLUMN_SQL = f"""
 SELECT s.schemaname, s.tablename, s.attname,
        s.n_distinct, s.null_frac, s.correlation,
        s.most_common_freqs,
+       (s.most_common_vals::text::text[])[1:{MCF_KEPT}] AS most_common_vals,
+       format_type(a.atttypid, a.atttypmod) AS data_type,
        GREATEST(c.reltuples, 0) AS row_count,
        st.last_analyze, st.last_autoanalyze,
        (icol.attname IS NOT NULL) AS in_index_or_constraint
 FROM pg_stats s
 JOIN pg_namespace n ON n.nspname = s.schemaname
 JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = s.tablename
+JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = s.attname
 LEFT JOIN pg_stat_all_tables st ON st.relid = c.oid
 LEFT JOIN (
     SELECT n.nspname AS schemaname, c.relname AS tablename, a.attname
@@ -252,6 +262,49 @@ def _decode_ndv(
     if row_count <= 0:
         return None
     return max(-float(n_distinct) * row_count, 1.0)
+
+
+# A column name that suggests a secret, as neki_capture.sql filters it. The most
+# common value of such a column is a repeated secret, so it is not hashed. A
+# bare "key" is not on the list: tenant_key and customer_key are the columns a
+# sharding scheme needs.
+_SECRET_COLUMN = re.compile(
+    r"token|password|secret"
+    r"|(^|_)(api|access|private|auth|session|encryption)_key$"
+    r"|(^|_)(session|auth|cookie|csrf|refresh)_id$",
+    re.IGNORECASE,
+)
+
+
+def _top_value_hashes(row: Dict[str, Any]) -> Optional[List[str]]:
+    """The values behind the kept frequencies, each as its join hash.
+
+    The hash is the unsalted canonical hash that distributions.json uses with
+    hash_values, so a value still joins its traffic in burst.csv. An empty list
+    means the column has no common values. None means the values are not given:
+    the column's name suggests a secret, its type has no canonical form, a value
+    is null or does not read as its type, the values do not match the
+    frequencies, or the row carries no values, as a Citus table's combined row
+    does.
+    """
+    freqs = row.get("most_common_freqs") or []
+    if not freqs:
+        return []
+    if _SECRET_COLUMN.search(row.get("attname") or ""):
+        return None
+    values = row.get("most_common_vals")
+    type_name = row.get("data_type")
+    if values is None or type_name is None or refusal_reason(type_name):
+        return None
+    if len(values) != min(len(freqs), MCF_KEPT):
+        return None
+    # PostgreSQL never lists a null here, but str(None) would hash as "None".
+    if any(value is None for value in values):
+        return None
+    try:
+        return [join_hash(type_name, str(value)) for value in values]
+    except ValueError:
+        return None
 
 
 class WorkloadCollector(DatabaseAnalyzer):
@@ -569,7 +622,8 @@ class WorkloadCollector(DatabaseAnalyzer):
             snapshot["columns"] = [self._column_row(dict(r)) for r in rows]
 
     def _column_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
-        """One column's distribution. Frequencies only, never the values."""
+        """One column's distribution: the frequencies, and the top values as
+        join hashes. The values themselves stop here, so no snapshot holds one."""
         freqs = list(row.get("most_common_freqs") or [])
         n_distinct = _number(row.get("n_distinct"))
         return {
@@ -587,6 +641,9 @@ class WorkloadCollector(DatabaseAnalyzer):
             # The head of the distribution, and how much of the table the whole
             # list accounts for. The tail is what is dropped, not the signal.
             "top_frequencies": [_number(f) for f in freqs[:MCF_KEPT]],
+            # The values behind those frequencies, in the same order, each as
+            # its join hash.
+            "top_value_hashes": _top_value_hashes(row),
             "mcv_coverage": _number(sum(freqs)) if freqs else None,
         }
 

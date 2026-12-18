@@ -507,10 +507,13 @@ system. Every file in it is mode `0600`, and the directory carries a
 
 It holds table, column and index names, statement shapes, row counts, a
 distinct-value count and null fraction per indexed column, and a
-`manifest.json` recording when the capture ran and over which intervals. It
+`manifest.json` recording when the capture ran, over which intervals, and how
+the query log covered them. It
 also holds values from your data in `distributions.json`: the most common
 values of the columns you declared, as they are, unless you set
-`hash_values: true`.
+`hash_values: true`. `column_stats.json` holds hashes of values: up to ten of
+the most common values of every column the capture role can read in `pg_stats`,
+each as a SHA-256 hash with no salt.
 With `capture_log` on, `burst.csv` holds the literal values from your queries.
 See
 [Privacy](#privacy-what-leaves-your-database-and-what-never-does) below, which
@@ -529,10 +532,11 @@ It reads `pg_stat_statements`, `pg_stat_user_tables`, `pg_stat_user_indexes`,
 `pg_extension`, `information_schema.columns`, and the catalogs that the schema
 analyzer already reads.
 
-It also reads `pg_stats`. For indexed and constrained columns it reads only
-the counts and frequencies. For the columns you declare in
+It also reads `pg_stats`. For every column it can see there, it reads the
+counts and frequencies, and up to ten of the most common values, which it replaces with
+hashes as it reads them. For the columns you declare in
 [step 6](#6-declare-the-columns-your-migration-engineer-names), it also reads
-`most_common_vals`, the most common values themselves.
+`most_common_vals` in full, and keeps the most common values themselves.
 
 PostgreSQL shows a column in `pg_stats` only to a role that may `SELECT` it.
 The capture role holds `pg_monitor` and nothing else, so the counts cover only
@@ -585,21 +589,24 @@ Aurora, or a database flag on Cloud SQL and AlloyDB.
 
 You are about to send a file to another company, so you should know exactly what
 is in it. The short version: the bundle describes the *shape* of your queries and
-the *size* of your tables. It also holds one set of values from your data: the
-most common values of the columns you declare in
-[step 6](#6-declare-the-columns-your-migration-engineer-names). A sharding scheme
-is planned from where those values fall, so the capture cannot leave them out.
+the *size* of your tables. It also holds values from your data: the most common
+values of the columns you declare in
+[step 6](#6-declare-the-columns-your-migration-engineer-names), and up to ten of
+the most common values of every column the capture role can read, as hashes. A sharding
+scheme is planned from where those values fall, so the capture cannot leave
+them out.
 
 | In the bundle | Never in the bundle |
 | --- | --- |
 | Table, column and index names | Any row from any table |
 | Query shapes, with values removed | The values your queries search for, unless you turn on `capture_log` |
 | How often each query ran, and how long it took | Passwords, connection strings or credentials |
-| Row counts and table sizes | Values of any column you did not declare |
-| How evenly each column's values are spread | Sampled values from database statistics, other than the declared columns |
+| Row counts and table sizes | Values of any column you did not declare, other than as hashes |
+| How evenly each column's values are spread | Sampled values from database statistics, other than the declared columns and the hashes |
 | How many rows were written to each table | |
 | Your PostgreSQL settings and version | |
 | **The most common values of each declared column**, as they are, and how often each occurs | |
+| **Up to ten of the most common values of every column the capture role can read**, each as a SHA-256 hash with no salt, except a column whose name suggests a secret | |
 
 The declared columns' values come from `pg_stats`, the statistics PostgreSQL
 keeps for its own query planner. The tool scans no table to get them. By
@@ -607,6 +614,17 @@ default the values ship as they are, because the migration team must know
 which shard each value goes to. `init` lists each declared column before the
 capture starts, and the bundle's README lists them again. See
 [Recording the common values of chosen columns](#recording-the-common-values-of-chosen-columns).
+
+The hashed values in `column_stats.json` come from `pg_stats` too, and the
+tool hashes each one as it reads it, so no value is written to disk. The hash is
+SHA-256 with no salt, so the migration team can match a value to its traffic.
+A hash hides a value that nobody can guess, such as a UUID. It does not hide a
+value that is easy to guess, such as a status name or a small number, because
+whoever holds the file can hash each candidate and compare. A column whose name
+suggests a secret has no hashes: a name with `token`, `password` or `secret` in
+it, a key such as `api_key` or `private_key`, or an id such as `session_id` or
+`refresh_id`. `init` says so before the capture starts, and the bundle's README
+says it again.
 
 One more setting adds values: [`capture_log`](#the-exception-burstcsv), which
 is off by default, writes the literal values from your queries to `burst.csv`.
@@ -1068,12 +1086,14 @@ see [W215](#w215-burst_outside_window).
 
 ## Recording the common values of chosen columns
 
-`column_stats.json` says how unevenly a column's values are spread, never which
-values those are. A sharding scheme needs to know which values those are. When
+`column_stats.json` says how unevenly a column's values are spread, and gives
+the most common values only as hashes. A sharding scheme needs to know which
+values those are. When
 one tenant holds 40% of the rows, the migration team must know which tenant it
 is, so they can place it and match it to that tenant's traffic.
 
-The capture records this for the columns you declare, and for no other. It
+The capture records the values themselves for the columns you declare, and
+for no other. It
 reads `most_common_vals` and `most_common_freqs` from `pg_stats`: the most
 common values PostgreSQL's last `ANALYZE` sampled, and how often each occurs. It
 scans no table. Your PlanetScale migration engineer tells you which columns to

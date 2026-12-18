@@ -71,6 +71,8 @@ def _column_stats(usable: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "last_analyze": current.get("last_analyze"),
                 "last_autoanalyze": current.get("last_autoanalyze"),
                 "top_frequencies": top,
+                # From the same reading as top_frequencies, so the two align.
+                "top_value_hashes": current.get("top_value_hashes"),
                 "mcv_coverage": current.get("mcv_coverage"),
                 "top_share": top[0] if top else None,
                 "first_seen": {

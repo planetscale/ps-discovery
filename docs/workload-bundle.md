@@ -38,8 +38,8 @@ a customer.
 | `schema.sql` | sequences, tables, indexes, constraints, views, and foreign keys last |
 | `plantest_counts.json` | row count per table, plus NDV and null fraction for the indexed and constrained columns the capture role may `SELECT` ([why](#column-statistics)) |
 | `plantest_counts-card.json` | identical bytes, under the second name the planning tools open |
-| `manifest.json` | when the capture ran, and over which intervals |
-| `column_stats.json` | per-column value distribution, for judging a shard key |
+| `manifest.json` | when the capture ran, over which intervals, and how the query log covered them |
+| `column_stats.json` | per-column value distribution, for judging a shard key, with the most common values as hashes |
 | `table_activity.json` | writes, index use, size and growth per table, over the measured window |
 | `README.md` | a summary of what was collected, regenerated for each bundle |
 
@@ -215,7 +215,8 @@ is reported. Two notes on fidelity:
 
 `manifest.json` says when the capture ran. It holds no findings: everything
 about *what* was captured is readable from the files above, and a second copy
-here would be a second source that can disagree with them.
+here would be a second source that can disagree with them. The `log` block says
+how the query log's reads covered the window, which no other file records.
 
 ```json
 {
@@ -228,12 +229,29 @@ here would be a second source that can disagree with them.
   "intervals_skipped": [],
   "resets_observed": 0,
   "capped": false,
-  "pgss": { "max": 5000, "evicted": false }
+  "pgss": { "max": 5000, "evicted": false },
+  "log": {
+    "reads": [
+      {
+        "start": "2026-08-31T09:00:00Z",
+        "end": "2026-08-31T09:10:00Z",
+        "bounds": "read",
+        "source": "log_fdw",
+        "sample_rate": 1.0,
+        "files_read": 2,
+        "files_not_read": 0,
+        "records_lost": null
+      }
+    ],
+    "gaps": [{ "start": "...", "end": "2026-08-31T09:00:00Z" }],
+    "known_shortfalls": ["gap"]
+  }
 }
 ```
 
 `schema_version` is a contract with the tool that reads the file, so it moves
-when a field changes meaning, not when this tool changes.
+when a field changes meaning, not when this tool changes. A new field does not
+move it, because the reader ignores a key that it does not know.
 
 `intervals` carries one entry per measured pair of snapshots, with that
 interval's own call count. Nothing else in the bundle records it, and it is
@@ -244,7 +262,9 @@ because the two snapshots are not ordered by the server clock, appears in
 
 Every timestamp comes from the database server rather than the host running
 cron, so a clock difference between the two cannot shift the window.
-`generated_at` is the exception: it is when `finalize` ran.
+`generated_at` is an exception: it is when `finalize` ran. The bounds of a
+`log_fdw` read in `log` are the other: they come from the host that ran
+`collect`, because the read filtered the log by them.
 
 `capped` is true when any snapshot reached `workload.statement_row_limit`, which
 means the tail of the workload is missing from that snapshot.
@@ -259,6 +279,52 @@ lost. Treat `null` as unknown, not as falsy.
 
 When `pgss.evicted` is `true`, the README's caveats say so too.
 
+### The query log's coverage
+
+`log` says how the query log's reads covered the window. With `capture_log`
+off, it holds no read and names `no_log`.
+
+- `reads` holds one entry for each log read whose statements or bounds fall in
+  the window, in the order of their start.
+  `bounds` is `read` when `start` and `end` are the bounds that the read
+  filtered the log to. A `log_fdw` read has them. An exported file has none, so
+  its `bounds` is `statements`, and `start` and `end` are its first and last
+  statement. A quiet start or end then looks the same as a gap.
+- `sample_rate` is the share of the server's transactions that the log holds,
+  or `null` when it is not known.
+- `files_not_read` counts the log files that a read could not read.
+  `records_lost` counts the pgAudit records that were in the log and became no
+  statement. It is `null` for a statement log, because its reader keeps no such
+  count, and when a stored count is not a number. Treat `null` as unknown, not
+  as zero.
+- `gaps` are the parts of the window that no read covered. A read that read no
+  file covers nothing. `gaps` is `null` when a read's bounds or the window are
+  not known.
+- `known_shortfalls` names each known reason that the log may not hold every
+  statement of the window:
+
+| Code | Reason |
+| --- | --- |
+| `no_log` | No log read is in the window |
+| `no_window` | The capture has one snapshot, so it measures no window |
+| `read_unreadable` | `finalize` could not open a stored log read |
+| `bounds_unknown` | A read has only its first and last statement as bounds |
+| `gap` | Part of the window has no read |
+| `sampled` | A read holds a sample of the server's transactions |
+| `rate_unknown` | A read records no sample rate. pgAudit records none. A statement log records none when its settings log no whole transactions, or when it is an exported file and `capture_log_sample_rate` is not set |
+| `records_lost` | A pgAudit read lost records |
+| `files_not_read` | A read could not read a log file |
+
+An empty list is not a guarantee that the log holds every statement. The
+server can lose log lines that no reader sees, a log file can rotate away
+before a `log_fdw` read, and a statement that runs across a snapshot can fall
+into a different interval from its log line.
+
+A `log_fdw` capture names `gap` unless the clock of the host that runs
+`collect` is wrong. Each `collect` reads only the `capture_log_seconds` that it
+watched, and the window starts at the snapshot that `init` takes, before the
+first watch.
+
 ## Column statistics
 
 Row counts say how big a table is. They cannot say whether a column can spread
@@ -266,13 +332,18 @@ it. A key whose most common value holds 40% of the rows puts 40% of that table
 on one shard, however many shards there are, and no row count shows that.
 
 `column_stats.json` carries, per column, `n_distinct`, `null_frac`,
-`correlation`, and the first ten entries of `most_common_freqs` with the share
-of the table the whole list accounts for. Read `top_share` first: it is the
-fraction of rows holding the single most common value.
+`correlation`, the first ten entries of `most_common_freqs` with the share of
+the table the whole list accounts for, and the values behind those ten as
+hashes. Read `top_share` first: it is the fraction of rows holding the single
+most common value.
 
     {"table": "public.customer", "column": "c_credit",
      "n_distinct": 2.0, "null_frac": 0.0, "top_share": 0.9012,
-     "top_frequencies": [0.9012, 0.0988], "mcv_coverage": 1.0,
+     "top_frequencies": [0.9012, 0.0988],
+     "top_value_hashes": [
+       "565dffb1fb9958b2c8ec527d6843426d9d150c5e15c94fcd1beef656d1f640da",
+       "8e25f8c018a678899427604d7aae01363dabc4bafc2299d25132021ddc3b1470"],
+     "mcv_coverage": 1.0,
      "first_seen": {"n_distinct": 2.0, "null_frac": 0.0, "top_share": 0.9012}}
 
 A `top_share` of `null` means PostgreSQL kept no list of common values for that
@@ -284,9 +355,25 @@ column that spreads evenly at the start of a capture and piles onto one value by
 the end is visible as a change. `columns_whose_skew_moved` counts how many moved
 by more than five percentage points.
 
-**Frequencies, never values.** `most_common_vals` and `histogram_bounds` hold
-sampled rows from your tables, and this file never reads them. It says how often
-the values in a column occur, and never what they are. The values of the columns
+**Values only as hashes.** `most_common_vals` and `histogram_bounds` hold
+sampled rows from your tables. `histogram_bounds` is never read.
+`most_common_vals` is read only for the values whose frequencies are kept, and
+each value is replaced by its SHA-256 hash, with no salt, as it is read, so no
+value is written to disk. `top_value_hashes` lists the hashes in the order of
+`top_frequencies`. An empty list means the column has no common values. `null`
+means the values are not given: the column's name suggests a secret, such as
+`api_key`, `session_id` or a name with `token`, `password` or `secret` in it,
+the column holds binary or date and time values, a value does not read as its
+type, or the values do not match their frequencies. The hash is the one that
+`distributions.json` uses with `hash_values: true`, so a value can be matched to
+its traffic in `burst.csv`.
+
+A hash hides a value that nobody can guess, such as a UUID. It does not hide a
+value that is easy to guess, such as a status name or a small number, because
+whoever holds the file can hash each candidate and compare. Treat the hashes as
+the values.
+
+The values of the columns
 you declare are in [`distributions.json`](#value-distributions).
 
 The figures come from the last `ANALYZE`, so they are a sample and an estimate,
@@ -302,9 +389,9 @@ does not replace an earlier reading, and the caveats count those snapshots.
 
 ## Value distributions
 
-`column_stats.json` says how skewed a column is. It cannot say which values
-carry the skew, and so cannot connect a hot value in `burst.csv` to its share
-of the table. `distributions.json` can, for the columns you declare under
+`column_stats.json` says how skewed a column is, and names the values that
+carry the skew only as hashes, which cannot be placed on a shard.
+`distributions.json` holds the values themselves, for the columns you declare under
 `database.workload.distributions`. The file holds values from your data, and
 the bundle README lists each column in it.
 [The setup](workload_capture.md#recording-the-common-values-of-chosen-columns)

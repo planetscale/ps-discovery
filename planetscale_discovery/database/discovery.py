@@ -193,7 +193,7 @@ class PostgreSQLDiscovery:
                     cursor.execute(
                         "SET statement_timeout = %s", (self.statement_timeout,)
                     )
-                    cursor.execute("SET search_path = pg_catalog")
+                    cursor.execute("SET search_path = pg_catalog, pg_temp")
             if self.results.get("engine") == "cockroachdb":
                 self._allow_cockroach_internals(analyzer_connection)
 
