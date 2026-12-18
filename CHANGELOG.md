@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-18
+
+### Added
+
+- **Render provider.** Cloud discovery inventories Render Postgres databases and read replicas. See [Render Setup](docs/providers/render.md).
+- **MySQL workload capture.** `ps-discovery workload` runs on MySQL 8.0 and later, with the slow log for `capture_log` and histograms of declared columns. See [Workload Capture](docs/workload_capture.md#mysql).
+- **More MySQL statistics.** MySQL discovery reads current row counts and sizes, column distinct counts and index I/O.
+- **`neki_capture`.** A psql-only workload capture for hosts that cannot run the CLI. See [neki_capture](neki_capture/README.md).
+- **Hashed common values in `column_stats.json`.** The workload capture records the most common values of each readable column as SHA-256 hashes.
+- **Query log coverage in `manifest.json`.** A new `log` block lists each log read in the capture window and the parts of the window that no read covered.
+- **Collection status.** `summary.collection_status` says whether each requested source was collected, and discovery warns when one was not. See [Output Format](docs/output-format.md#collection-status).
+
+### Changed
+
+- A failed PostgreSQL section read is recorded in `analysis_gaps`.
+- The PostgreSQL settings reports show `[masked]` for secret settings.
+- The standalone SQL script runs read-only with a pinned `search_path`, and no longer prints statement text.
+- Releases are published to PyPI as `ps-discovery`.
+
+### Fixed
+
+- Workload capture reads `pg_stat_statements` versions before 1.8.
+
 ## [2.4.0] - 2026-11-25
 
 ### Added

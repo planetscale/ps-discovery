@@ -224,7 +224,7 @@ how the query log's reads covered the window, which no other file records.
   "schema_version": 3,
   "capture_id": "b01d8e74",
   "generated_at": "2026-08-31T14:27:19Z",
-  "discovery_version": "2.4.0",
+  "discovery_version": "2.5.0",
   "window": { "start": "...", "end": "...", "tz": "UTC" },
   "intervals": [{ "start": "...", "end": "...", "calls": 146079 }],
   "intervals_skipped": [],
