@@ -13,9 +13,9 @@ azure-core==1.41.0 \
     #   azure-identity
     #   azure-mgmt-core
     #   msrest
-azure-identity==1.27.0 \
-    --hash=sha256:6a4c50e25e8e9a47b324a95ad024897e56cb3c6241e0094e93b126a2bf71edc5 \
-    --hash=sha256:92fd2a93c0d2f777dac6c04e5fd7d5734f6643582b983544ef66b4575844e46d
+azure-identity==1.27.1 \
+    --hash=sha256:27f2bab0b12b159128ea9d8c3b4afeb4b15254f042d8935f031f953b27454e23 \
+    --hash=sha256:a6b87817ee08c59e79bc082698b247ab26ee9db368322437acb623fb29b21b13
     # via -r requirements/setup.in
 azure-mgmt-core==1.6.0 \
     --hash=sha256:0460d11e85c408b71c727ee1981f74432bc641bb25dfcf1bb4e90a49e776dbc4 \
@@ -36,16 +36,16 @@ azure-mgmt-postgresqlflexibleservers==1.1.0 \
     --hash=sha256:87ddb5a5e6d12c45769485d234cfe0322140e3a0a7636d0e61fb00ac544b5d20 \
     --hash=sha256:9ede9d8ba63e9d2879cb74adc903c649af3bc5460a02787287b0cd18d754af14
     # via -r requirements/setup.in
-boto3==1.44.15 \
-    --hash=sha256:1d8db9d5c4cd9a5efa7cf72ebf7652413dc2a84d46164a4e1a516618ed6fab40 \
-    --hash=sha256:578f6f3c6fa240ab822978e10824643407e18f5e8cd88d7dec0872fc37e9a5d9
+boto3==1.44.19 \
+    --hash=sha256:34e1d0fd923c25435c95131e9c2da4bef1c937d2fe2655d59f200601ab53f3fd \
+    --hash=sha256:44a0df026f03730a3b075c0aa21262d2d8361d1457d6d9c86a038548f7e4b537
     # via
     #   -c requirements/../requirements-lock.txt
     #   -r requirements/setup.in
     #   snowflake-connector-python
-botocore==1.44.15 \
-    --hash=sha256:60a9b482f0a4ba662fb9f33fd5ace3e59ef3ae6046fd6020250837554e3dbafa \
-    --hash=sha256:60fb3d91996cce855ef9c5ae9615151cd4c674f12fae33ccc7cfe72b36abcb3d
+botocore==1.44.19 \
+    --hash=sha256:52d58a57c30c460fd167c6548327636cb1c9f03e99a0a9194827589d5e843a57 \
+    --hash=sha256:9988f00452e58376f2836b27af8572747f14ac00a873b3f4132efeac9c0a12a0
     # via
     #   -c requirements/../requirements-lock.txt
     #   -r requirements/setup.in
@@ -527,22 +527,22 @@ filelock==3.32.7 ; python_full_version < '3.11' \
     --hash=sha256:37b8a3d9811b0f9aef7e5ec5c71bb320de52df51e6ca9bcd6f5ad81187660da7 \
     --hash=sha256:65ff0d0190ea42038b32bda4b77834fb05be2cad4c5b9b01aa4dfb3614536e52
     # via snowflake-connector-python
-google-api-core==2.44.0 \
-    --hash=sha256:5ab9a396965c1227d7dea4581e562b7018aa2bca96d2de0be5eb70dc9c8ab3a1 \
-    --hash=sha256:8cb9ad8af28de9bc75121686d69b697ce0937e21fad2ad80c9a7e89f22b26e1f
+google-api-core==2.45.0 \
+    --hash=sha256:9dd9d05baaa141d95a09eb99b30922fd8de5e43c2a9531cf4b501d1201339188 \
+    --hash=sha256:d965b90fc29e1f8cd84a6e4af2154fd008dd6d74b5fd322e02c6b858cfcac355
     # via
     #   google-api-python-client
     #   google-cloud-alloydb
     #   google-cloud-compute
     #   google-cloud-monitoring
     #   google-cloud-resource-manager
-google-api-python-client==2.202.0 \
-    --hash=sha256:aaa90064c9bb642ff1d065b22ca8958a2cb6e345909cefe70d0e5452fc50e08b \
-    --hash=sha256:ae126c8e91f43c331e23dbd83bc4a8075699dd48089cebc7295f6ab2f5850fc5
+google-api-python-client==2.203.0 \
+    --hash=sha256:1ab7d533e189950ba7d1650949cf024363c259ff471d48f4d6c9420140977092 \
+    --hash=sha256:4f47a0b88437200964d934c63d1018f60a0e2a9ee12e7fdf955928cb9597897d
     # via -r requirements/setup.in
-google-auth==2.63.1 \
-    --hash=sha256:3c977ca57114a302c2589f3a24be7ca1b6862d30da7619f4230a78809f58a0e9 \
-    --hash=sha256:f69f387dba9abe536fec87483a749485f2ef0c81bfa79f609d9873e57054a1a5
+google-auth==2.63.3 \
+    --hash=sha256:20de3285321a509e1497a5bc7e75f35f0bce0fe47f751345b1d2a929d79ea6f0 \
+    --hash=sha256:88963208be0f9c55f54dd7901cbad9c99665be28ef8876a943a8fbaa4e540a4c
     # via
     #   -r requirements/setup.in
     #   google-api-core
@@ -560,9 +560,9 @@ google-cloud-alloydb==0.11.4 \
     --hash=sha256:770d25f8d87b432b8beb03dcc30cda6216361eb62c9a96927bb60d9eefff7ed7 \
     --hash=sha256:f1a536fefe3730632bd171bc4a1e8600d3e42d7d2abf57be878a5f2e71f17b7d
     # via -r requirements/setup.in
-google-cloud-compute==1.58.0 \
-    --hash=sha256:2fe9e1fce90de5d2b5f5ace9e9be7ef334af6f39e50e5ff63a8650577a1268e4 \
-    --hash=sha256:e0b4e0c0cce79b1dda0c5f2f633704009307ff1768959755d4f22caa8c18e641
+google-cloud-compute==1.59.0 \
+    --hash=sha256:c104060d09ed42e43d7e6a89314d433e2d7ac863280324337b7362181e959a75 \
+    --hash=sha256:fd231e51b4ae616bdb665785c5384297e2d714a769bbbfdb88be69210069e5d1
     # via -r requirements/setup.in
 google-cloud-monitoring==2.32.0 \
     --hash=sha256:507501ce1c39161c071754f7ed14cd527788b4ea44a1d052bd815c115a70ea48 \
@@ -666,9 +666,9 @@ httplib2==0.32.1 \
     # via
     #   google-api-python-client
     #   google-auth-httplib2
-idna==3.20 \
-    --hash=sha256:a7db850025b95ded1eae8a46181a1a6c56c92c96f0e2b005d9ff8dc0210cab44 \
-    --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
+idna==3.21 \
+    --hash=sha256:13c8b14853c5c336eaab526f3390817e9c8fcd8fa175abdd1a7480a5c94f99cb \
+    --hash=sha256:387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7
     # via
     #   requests
     #   snowflake-connector-python
@@ -710,9 +710,9 @@ oauthlib==4.0.1 \
     --hash=sha256:3d73febdb6faa00f277c81fb04be7b7586fb96fc3b7f0b9c772dada69a25ede7 \
     --hash=sha256:498a298876e996301950a5b053d12c31628bb7b895db03666430c69ce182eb61
     # via requests-oauthlib
-opentelemetry-api==1.45.2 \
-    --hash=sha256:2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34 \
-    --hash=sha256:d7b0008e21e5fd61cbe7a7f34ca3b6905a78ab677d9bc395e299359c75cda6b4
+opentelemetry-api==1.46.1 \
+    --hash=sha256:070965952c8c5c5fe4784b19c1a413aaa9d4f9e0651bc3cbac4aa8a74888acd9 \
+    --hash=sha256:d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5
     # via google-api-core
 packaging==26.4 ; python_full_version < '3.11' \
     --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2 \
