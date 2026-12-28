@@ -8,4 +8,4 @@
 # To regenerate:
 #   uv pip compile requirements/setup-pip.in -o requirements/setup-pip.txt --universal --python-version 3.10 --generate-hashes --no-header --upgrade
 #
-pip>=25.0
+pip>=26.3.1
